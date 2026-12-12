@@ -1,20 +1,18 @@
-# FinTax-agent
+# FinTax
 
-A purpose-built **workflow agent** (not a chatbot) that turns a raw bank-statement CSV into an explainable, export-ready
-income-tax preparation file for Indonesian freelancers. / Agent alur kerja yang mengubah CSV mutasi rekening menjadi
-rekap persiapan SPT yang bisa dijelaskan.
+**AI-powered personal finance & tax assistant for Indonesian freelancers.**
+Turns a raw bank-statement CSV into categorized cash-flow records and an explainable, export-ready income-tax preparation file. / Mengubah CSV mutasi rekening menjadi catatan arus kas dan rekap persiapan pajak yang bisa dijelaskan.
 
 > Estimate only, not tax advice. / Hanya estimasi, bukan nasihat pajak.
 
-## Why it is an agent
-CSV -> sandbox parse -> rule + Gemini classification (confidence + reason per row) -> human review ->
-**deterministic tax tools over MCP** -> CSV/Excel export, with a full activity log of every step and tool call.
+## Why it is an agent, not a chatbot
+FinTax is a purpose-built **workflow agent**. Gemini interprets messy transaction descriptions and proposes labels; humans verify; **every number comes from deterministic Python executed through MCP tools**.
 
 ```mermaid
 flowchart LR
   U[Upload CSV + settings] --> S[Sandbox: parse CSV]
   S --> R[Rules via MCP tool]
-  R --> G{Confident?}
+  R --> G{Confidence >= 0.7?}
   G -- no --> A[Gemini 2.5 Flash<br/>structured JSON]
   A --> H[Human review]
   G -- yes --> T
@@ -23,47 +21,112 @@ flowchart LR
   L[(Run log)] -.-> S & R & A & T & X
 ```
 
-**Design rule:** the LLM only emits labels (validated against an enum, with confidence). Every number (sums, PTKP,
-Pasal 17 layers, credits) comes from deterministic Python executed through MCP tools. If Gemini proposes tool
-arguments that differ from the code-computed ones, a guardrail overrides them and logs it.
+**Design rule:** the LLM only emits labels (validated against an enum, with confidence). Sums, PTKP, Article 17 layers and credits come from MCP tools. If Gemini proposes tool arguments that differ from the code-computed ones, a guardrail overrides them and logs a warning.
+
+## Two engines on one codebase
+
+### 1. Tax-preparation pipeline (CSV → tax estimate)
+1. **Ingest**: parse CSV in a sandbox (local subprocess or Sandcovery); bad rows are rejected with a reason.
+2. **Rule pass**: keyword classifier via MCP; confidence ≥ 0.7 is accepted (`source=rule`).
+3. **AI pass**: remaining rows go to Gemini as structured JSON `{label, confidence, reason}`; confidence < 0.7 becomes `NEEDS_REVIEW`.
+4. **Human review**: the user edits labels (`source=human`) and the tax is recomputed.
+5. **Aggregate + tax**: `gross = Σ TAXABLE_INCOME`, `expenses = Σ DEDUCTIBLE_EXPENSE`; foreign-currency rows are excluded until an official rate is supplied. `compare_tax_modes` then runs:
+   - **NPPN**: `net = gross × norma`
+   - **Bookkeeping**: `net = gross − expenses`
+   - `PKP = max(net − PTKP, 0)` floored to thousands → Article 17 progressive tariff (5/15/25/30/35%) → minus tax credit.
+6. **Export + log**: CSV/XLSX with rules version, timestamp and an audit sheet; every step saved to `runs/<id>.json`.
+
+Row labels: `TAXABLE_INCOME`, `DEDUCTIBLE_EXPENSE`, `NON_TAXABLE`, `PERSONAL_EXPENSE`, `FOREIGN_CURRENCY_REVIEW`, `ONLINE_SALES_REVIEW`, `NEEDS_REVIEW`.
+
+### 2. Cash-flow wallet with tax guardrail (SQLite ledger)
+`CashflowExecutionAgent` classifies each inflow, then proposes an allocation that must be approved before it is committed.
+
+| Income category | Rule |
+|---|---|
+| `non_taxable` | no reserve; full amount goes to personal buckets |
+| `taxable_withheld` | client withholding is recorded as tax credit; no reserve |
+| `taxable_gross` | tax reserve (default 2.5% for ID) is set aside first |
+
+The remaining net amount is split into **needs 55% / safety_growth 25% / wants 20%** (rounding remainder goes to wants), next to the `tax_reserve` bucket.
+
+- **Policy Approval Gate:** `propose_income_allocation` (PENDING) → `[WAITING FOR AUTHORIZATION]` → `authorize_income_allocation` (EXECUTED / REJECTED).
+- **Locked reserve:** `record_personal_expense` hard-blocks spending from `tax_reserve` and logs an `EXPENSE_BLOCKED` event.
+- All amounts are integer Rupiah / `Decimal` (no float); each call returns an `activity_log` shown as a verbatim audit trail.
+- Ambiguous inflows (e.g. "transfer Rp3 juta" with no source) trigger one clarifying question instead of a guess.
+
+## MCP tools
+`list_professions`, `get_ptkp`, `classify_transaction(s)`, `calculate_tax_nppn`, `calculate_tax_bookkeeping`, `compare_tax_modes`, `calculate_global_freelance_tax` (ID / US / SG), `propose_income_allocation`, `authorize_income_allocation`, `record_personal_expense`, `get_wallet_and_tax_status`.
+
+Tool functions live in `mcp_server/tools.py` (single source of truth); the same functions are registered as MCP tools and exposed over REST.
 
 ## Features
-- Two modes (NPPN and bookkeeping) with a side-by-side recommendation
+- Two tax modes (NPPN and bookkeeping) with a side-by-side recommendation
 - Row-level explainability: label, reason, confidence, source (`rule` / `ai` / `human`)
 - Human-in-the-loop review that recomputes the tax
-- Safe handling of: reimbursements, foreign currency, salary, marketplace sales, interest, own-account transfers
-- Never guesses a norma: unavailable norma raises an explicit error; unverified norma shows a warning
-- Run history + exportable Excel with an audit sheet and the tax-rules version
+- Safe handling of reimbursements, foreign currency, salary, marketplace sales, interest and own-account transfers
+- Never guesses a norma: a missing norma raises an explicit error; an unverified norma shows a warning
+- Toolbox fallback: MCP first, direct local call if MCP fails (the reason is logged)
+- Run history, tool-call inspector and exportable Excel with the tax-rules version
 
 ## Quickstart
 ```bash
-python -m venv .venv && source .venv/bin/activate      # Windows WSL2 / Linux
+python -m venv .venv && source .venv/bin/activate      # Windows: WSL2 / Linux
 pip install -r requirements-dev.txt
-pytest -q                                              # tax engine + pipeline tests
+pytest -q                                              # 39 tests: tax engine, wallet engine, pipeline
 cp .env.example .env                                   # optional: add GEMINI_API_KEY
 streamlit run app/streamlit_app.py
 ```
-No Gemini key? It still runs: rules classify what they can, the rest goes to human review.
-Run the MCP server alone: `python -m mcp_server.server` (stdio) or `MCP_TRANSPORT=streamable-http PORT=8000 python -m mcp_server.server`.
+No Gemini key? It still runs: rules classify what they can and the rest goes to human review.
+
+**Streamlit tabs:** Run · Review · Result · Activity log.
+
+## Configuration (`.env`)
+| Variable | Purpose |
+|---|---|
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Gemini access (default `gemini-2.5-flash`) |
+| `TOOLBOX` | `mcp` (stdio, default) · `local` · `http` (deployed MCP; set `MCP_URL`) |
+| `SANDBOX` | `local` (default) · `sandcovery` (falls back to local on failure) |
+| `SANDCOVERY_API_KEY` | Sandcovery key (starts with `ak_`) |
+| `APP_API_KEY` | optional `X-API-Key` for the REST API; open demo access if unset |
+| `WALLET_DB_PATH` | SQLite wallet location (default `runs/wallet_state.db`) |
+
+## Running the MCP server and cloud API
+```bash
+python -m mcp_server.server                                      # MCP over stdio
+MCP_TRANSPORT=streamable-http PORT=8000 python -m mcp_server.server   # MCP over HTTP (/mcp)
+uvicorn app_cloud:app --host 0.0.0.0 --port 8000                 # FastAPI + MCP mounted at /mcp
+docker build -t fintax . && docker run -p 8000:8000 fintax       # same, containerized
+```
+`app_cloud.py` exposes `GET /health` (lists tools) and `POST /api/tools/{tool_name}` with body `{"args": {...}}` for frontend clients, alongside the MCP endpoint at `/mcp`.
+
+## Integrations
+- **Gemini** (`google-genai`): row classification and tool-call proposal, with offline-validated JSON schema.
+- **Sandcovery**: cloud sandbox for CSV parsing via the `SandboxRunner` adapter (`LocalRunner` / `SandcoveryRunner`). Smoke test: `python scripts/check_sandcovery.py`.
+- **Wellknown**: the deployed MCP server is submitted to the Wellknown agent index. Ownership verification files `.well-known-verify` and `.wellknown-verify` are in the repo root. Details in `docs/SANDCOVERY_AND_WELLKNOWN.md`.
 
 ## Repo map
 ```
-mcp_server/   tax_rules.py (engine) | classify_rules.py | tools.py | server.py (FastMCP) | norma_data.json
-agent/        orchestrator.py | llm.py (Gemini) | toolbox.py (MCP client) | sandbox.py | runlog.py | export.py | ingest_script.py
-app/          streamlit_app.py
-sample_data/  3 synthetic CSVs (clean, edge cases, mixed account)
-tests/        hand-calculated tax cases + end-to-end pipeline tests
-docs/         SCOPE_AND_ALGORITHM.md | SANDCOVERY_AND_WELLKNOWN.md
+app/            streamlit_app.py
+app_cloud.py    FastAPI REST + mounted MCP endpoint
+mcp_server/     tax_rules.py | classify_rules.py | wallet_engine.py | tools.py | server.py | norma_data.json
+agent/          orchestrator.py | cashflow_agent.py | llm.py | toolbox.py | sandbox.py | runlog.py | export.py | ingest_script.py
+sample_data/    freelancer_clean.csv | freelancer_edge_cases.csv | sme_mixed_account.csv
+tests/          test_tax_rules.py | test_wallet_engine.py | test_pipeline.py
+docs/           SCOPE_AND_ALGORITHM.md | SANDCOVERY_AND_WELLKNOWN.md
+Dockerfile      .github/workflows/ci.yml (pytest on push / PR)
 ```
 
-## Known limitations (honest list)
-- **Norma values are from a secondary source** and marked `verified: false`; confirm against PER-17/PJ/2015 Lampiran I.
-  Two professions have no norma yet.
-- PTKP for statuses other than TK/0 should be confirmed against the official regulation. K/I is out of scope.
-- Foreign-currency rows need a manual IDR amount (official tax rate); not auto-converted.
-- The Sandcovery runner is written against the official SDK and tested with a fake client; it has not run against a real key yet (`scripts/check_sandcovery.py`). Wellknown submission is manual (see `docs/SANDCOVERY_AND_WELLKNOWN.md`).
-- The Gemini code path is written against the `google-genai` SDK and validated offline (schema/validation tests),
-  but needs a real API key to be exercised end to end.
-- Run history lives on local disk (ephemeral on Streamlit Community Cloud).
+## Scope
+**In:** CSV upload; PTKP status and profession; per-row classification with confidence and reasons; human review; NPPN vs bookkeeping; tax credit input; wallet with tax reserve and approval gate; run log; CSV/Excel export.
+**Out:** official Coretax filing, VAT, UMKM final income tax, K/I (combined spouse income), real bank integration, automatic FX rates, multi-year optimization.
 
-See `DEPLOY.md` for deployment and `docs/SCOPE_AND_ALGORITHM.md` for scope, algorithm and references.
+## Known limitations (honest list)
+- **Norma values come from a secondary source** and are marked `verified: false`; confirm against PER-17/PJ/2015 Lampiran I. Professions with a norma: IT consultant, designer, photographer, writer, content creator; any profession without one has no norma yet.
+- PTKP for statuses other than TK/0 should be confirmed against the official regulation. Tax rules version is `2026.0-draft`.
+- Foreign-currency rows need a manual IDR amount (official tax rate).
+- The US/SG freelance tax functions are simplified estimates.
+- The Sandcovery runner is tested with a fake client; run `scripts/check_sandcovery.py` with a real key to confirm. Wellknown submission is manual.
+- The Gemini path is validated offline (schema/validation tests) and needs a real API key to be exercised end to end.
+- Run history and the wallet DB live on local disk (ephemeral on Streamlit Community Cloud and containers).
+
+See `docs/SCOPE_AND_ALGORITHM.md` for the algorithm and references.

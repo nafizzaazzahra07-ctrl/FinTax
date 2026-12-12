@@ -57,16 +57,39 @@ def compare_tax_modes(gross_income: int, deductible_expenses: int, ptkp_status: 
                             region_group, norm_rate=norm_rate_override, tax_credit=tax_credit)
 
 
+def calculate_global_freelance_tax(
+    country_code: str,
+    gross_income: int,
+    deductible_expenses: int = 0,
+    tax_credit: int = 0,
+) -> dict:
+    """Deterministic annual freelance tax estimate for ID, US, or SG.
+    Estimasi pajak tahunan freelancer yang deterministik untuk ID, US, atau SG."""
+    res = tr.calculate_international_freelance_tax(
+        country_code=country_code,
+        gross_income=gross_income,
+        deductible_expenses=deductible_expenses,
+        tax_credit=tax_credit,
+    )
+    res["activity_log"] = [
+        f"[{res['country_code']}] calculate_global_freelance_tax: "
+        f"gross={res['gross_income']} {res['currency']}, "
+        f"tax_payable={res['tax_payable']} {res['currency']} ({res['position']})."
+    ]
+    return res
+
+
 def propose_income_allocation(
     amount: int,
     income_category: str,
     withheld_tax: int = 0,
     description: str = "",
     tx_date: str = "",
-    reserve_rate_pct: Decimal | str = Decimal("2.5"),
+    reserve_rate_pct: Optional[Decimal | str] = None,
+    country_code: str = "ID",
 ) -> dict:
     """Simulate 3-branch income allocation as PENDING without altering bucket balances.
-    income_category: non_taxable | taxable_withheld | taxable_gross."""
+    income_category: non_taxable | taxable_withheld | taxable_gross. country_code: ID | US | SG."""
     return we.propose_income_allocation(
         amount=amount,
         income_category=income_category,
@@ -74,6 +97,7 @@ def propose_income_allocation(
         description=description,
         tx_date=tx_date,
         reserve_rate_pct=reserve_rate_pct,
+        country_code=country_code,
     )
 
 
@@ -88,6 +112,7 @@ def record_personal_expense(
     bucket: str,
     description: str = "",
     tx_date: str = "",
+    country_code: str = "ID",
 ) -> dict:
     """Record personal expense from needs/wants/safety_growth; hard-blocks tax_reserve.
     Catat pengeluaran dari needs/wants/safety_growth; blokir keras kantong tax_reserve."""
@@ -96,13 +121,14 @@ def record_personal_expense(
         bucket=bucket,
         description=description,
         tx_date=tx_date,
+        country_code=country_code,
     )
 
 
-def get_wallet_and_tax_status() -> dict:
-    """Return 4 bucket balances, safe_to_spend, tax credits, and PTKP TK/0 distance.
-    Kembalikan saldo 4 kantong, safe_to_spend, kredit pajak, dan jarak ke PTKP TK/0."""
-    return we.get_wallet_and_tax_status()
+def get_wallet_and_tax_status(country_code: str = "ID") -> dict:
+    """Return 4 bucket balances, safe_to_spend, tax credits, and tax-free threshold distance.
+    Kembalikan saldo 4 kantong, safe_to_spend, kredit pajak, dan jarak ke batas bebas pajak."""
+    return we.get_wallet_and_tax_status(country_code=country_code)
 
 
 TOOLS = {
@@ -115,6 +141,7 @@ TOOLS = {
         calculate_tax_nppn,
         calculate_tax_bookkeeping,
         compare_tax_modes,
+        calculate_global_freelance_tax,
         propose_income_allocation,
         authorize_income_allocation,
         record_personal_expense,

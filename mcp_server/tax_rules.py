@@ -45,6 +45,49 @@ BRACKETS: list[tuple[Optional[int], Decimal]] = [
 # NPPN hanya boleh jika peredaran bruto setahun < Rp4,8 miliar.
 NPPN_GROSS_LIMIT = 4_800_000_000
 
+# Multi-jurisdiction configuration (ID, US, SG) / Konfigurasi multi-yurisdiksi
+JURISDICTION_CONFIG: dict[str, dict] = {
+    "ID": {
+        "currency": "IDR",
+        "symbol": "Rp",
+        "default_reserve_pct": Decimal("2.5"),
+        "tax_free_threshold": PTKP_BASE,  # PTKP TK/0 (Rp54.000.000)
+    },
+    "US": {
+        "currency": "USD",
+        "symbol": "$",
+        "default_reserve_pct": Decimal("25.0"),  # Estimasi aman IRS Self-Employment + Federal
+        "tax_free_threshold": 14_600,
+        "standard_deduction": 14_600,            # Single filer estimate
+        "self_employment_rate": Decimal("0.153"),
+        "self_employment_base_factor": Decimal("0.9235"),
+    },
+    "SG": {
+        "currency": "SGD",
+        "symbol": "S$",
+        "default_reserve_pct": Decimal("5.0"),
+        "tax_free_threshold": 20_000,            # IRAS resident first S$20,000 0% bracket
+    },
+}
+
+# Simplified US Federal Single brackets (10% <= 11.6k, 12% <= 47.15k, 22% above)
+US_FEDERAL_BRACKETS: list[tuple[Optional[int], Decimal]] = [
+    (11_600, Decimal("0.10")),
+    (47_150, Decimal("0.12")),
+    (None, Decimal("0.22")),
+]
+
+# Simplified SG IRAS Resident brackets (0% <= 20k, 2% <= 30k, 3.5% <= 40k, 7% <= 80k, 11.5% above)
+SG_IRAS_BRACKETS: list[tuple[Optional[int], Decimal]] = [
+    (20_000, Decimal("0")),
+    (30_000, Decimal("0.02")),
+    (40_000, Decimal("0.035")),
+    (80_000, Decimal("0.07")),
+    (None, Decimal("0.115")),
+]
+
+_INTERNATIONAL_DISCLAIMER = "Estimate only, not official tax advice"
+
 _NORMA_FILE = Path(__file__).with_name("norma_data.json")
 
 
@@ -85,13 +128,36 @@ def ptkp_for(status: str) -> int:
     return PTKP_BASE + (PTKP_MARRIED_ADD if kind == "K" else 0) + PTKP_PER_DEPENDENT * deps
 
 
-def progressive_tax(pkp: int) -> tuple[int, list[dict]]:
-    """Apply Pasal 17 layers. Returns (tax, per-layer breakdown).
-    Terapkan lapisan Pasal 17. Mengembalikan (pajak, rincian per lapisan)."""
-    if pkp < 0:
-        raise ValueError("PKP must be >= 0")
-    remaining, lower, total, breakdown = pkp, 0, 0, []
-    for upper, rate in BRACKETS:
+def _require_non_negative_int(value: int, name: str) -> int:
+    """Validate strict non-negative integer monetary input (reject bool and float)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer amount, got {type(value).__name__}.")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0.")
+    return value
+
+
+def get_jurisdiction_config(country_code: str = "ID") -> tuple[str, dict]:
+    """Validate and return (normalized_code, config) from JURISDICTION_CONFIG."""
+    if not isinstance(country_code, str) or not country_code.strip():
+        raise ValueError("country_code must be a non-empty string.")
+    code = country_code.strip().upper()
+    if code not in JURISDICTION_CONFIG:
+        supported = ", ".join(JURISDICTION_CONFIG.keys())
+        raise ValueError(f"Unsupported country_code '{country_code}'. Supported: {supported}.")
+    return code, JURISDICTION_CONFIG[code]
+
+
+def _apply_progressive_brackets(
+    taxable_amount: int,
+    brackets: list[tuple[Optional[int], Decimal]],
+) -> tuple[int, list[dict]]:
+    """Apply progressive marginal brackets using Decimal floor rounding.
+    Terapkan tarif progresif berlapis dengan pembulatan ke bawah berbasis Decimal."""
+    if taxable_amount < 0:
+        raise ValueError("taxable_amount must be >= 0")
+    remaining, lower, total, breakdown = taxable_amount, 0, 0, []
+    for upper, rate in brackets:
         if remaining <= 0:
             break
         span = remaining if upper is None else min(remaining, upper - lower)
@@ -101,6 +167,14 @@ def progressive_tax(pkp: int) -> tuple[int, list[dict]]:
         remaining -= span
         lower = upper if upper is not None else lower
     return total, breakdown
+
+
+def progressive_tax(pkp: int) -> tuple[int, list[dict]]:
+    """Apply Pasal 17 layers. Returns (tax, per-layer breakdown).
+    Terapkan lapisan Pasal 17. Mengembalikan (pajak, rincian per lapisan)."""
+    if pkp < 0:
+        raise ValueError("PKP must be >= 0")
+    return _apply_progressive_brackets(pkp, BRACKETS)
 
 
 def _load_norma() -> dict:
@@ -260,3 +334,133 @@ def compare_modes(
         out["nppn_error"] = str(e)
     out["disclaimer"] = "Estimate only, not tax advice. / Hanya estimasi, bukan nasihat pajak."
     return out
+
+
+# ---------------------------------------------------------------------------
+# Multi-jurisdiction freelance tax estimator (ID, US, SG)
+# ---------------------------------------------------------------------------
+def _tax_position(tax_payable: int) -> str:
+    """Map integer tax_payable to standardized international position."""
+    if tax_payable > 0:
+        return "TAX_DUE"
+    if tax_payable < 0:
+        return "REFUND"
+    return "ZERO"
+
+
+def calculate_international_freelance_tax(
+    country_code: str,
+    gross_income: int,
+    deductible_expenses: int = 0,
+    tax_credit: int = 0,
+) -> dict:
+    """Deterministic annual freelance tax estimate for ID, US, or SG (int + Decimal only).
+    Estimasi pajak tahunan freelancer yang deterministik untuk ID, US, atau SG."""
+    code, cfg = get_jurisdiction_config(country_code)
+    gross = _require_non_negative_int(gross_income, "gross_income")
+    expenses = _require_non_negative_int(deductible_expenses, "deductible_expenses")
+    credit = _require_non_negative_int(tax_credit, "tax_credit")
+
+    if code == "ID":
+        # Delegasikan ke NPPN default (it_consultant 50% norma, PTKP TK/0)
+        id_res = calculate_nppn_tax(
+            gross_income=gross,
+            ptkp_status="TK/0",
+            profession_code="it_consultant",
+            tax_credit=credit,
+        )
+        steps = list(id_res.steps)
+        if expenses > 0:
+            steps.append({
+                "step": "Deductible expenses note",
+                "formula": "NPPN 50% norma ignores itemized expenses",
+                "value": expenses,
+            })
+        return {
+            "country_code": code,
+            "currency": cfg["currency"],
+            "symbol": cfg["symbol"],
+            "gross_income": gross,
+            "deductible_expenses": expenses,
+            "taxable_income": id_res.pkp,
+            "tax_before_credit": id_res.tax_before_credit,
+            "tax_credit": credit,
+            "tax_payable": id_res.tax_payable,
+            "position": _tax_position(id_res.tax_payable),
+            "brackets": id_res.brackets,
+            "steps": steps,
+            "warnings": id_res.warnings,
+            "rules_version": TAX_RULES_VERSION,
+            "disclaimer": _INTERNATIONAL_DISCLAIMER,
+        }
+
+    if code == "US":
+        # IRS Schedule C net profit -> SE tax (92.35% * 15.3%) -> 1/2 SE deduction -> std deduction -> Federal
+        net_profit = max(gross - expenses, 0)
+        se_taxable = _mul_floor(net_profit, cfg["self_employment_base_factor"])
+        se_tax = _mul_floor(se_taxable, cfg["self_employment_rate"])
+        agi_after_half_se = max(net_profit - (se_tax // 2), 0)
+        std_deduction = cfg["standard_deduction"]
+        federal_taxable = max(agi_after_half_se - std_deduction, 0)
+        federal_tax, brackets = _apply_progressive_brackets(federal_taxable, US_FEDERAL_BRACKETS)
+        total_tax = se_tax + federal_tax
+        payable = total_tax - credit
+        steps = [
+            {"step": "Gross income", "formula": "annual freelance gross (USD)", "value": gross},
+            {"step": "Net profit", "formula": "max(gross - deductible_expenses, 0)", "value": net_profit},
+            {"step": "SE taxable base", "formula": "floor(net_profit * 0.9235)", "value": se_taxable},
+            {"step": "Self-employment tax", "formula": "floor(se_taxable * 0.153)", "value": se_tax},
+            {"step": "AGI after 1/2 SE deduction", "formula": "max(net_profit - (se_tax // 2), 0)", "value": agi_after_half_se},
+            {"step": "Federal taxable income", "formula": f"max(agi - {std_deduction}, 0)", "value": federal_taxable},
+            {"step": "Federal income tax", "formula": "progressive Single brackets (10%/12%/22%)", "value": federal_tax},
+            {"step": "Tax before credit", "formula": "self_employment_tax + federal_tax", "value": total_tax},
+            {"step": "Tax payable", "formula": "tax_before_credit - tax_credit", "value": payable},
+        ]
+        return {
+            "country_code": code,
+            "currency": cfg["currency"],
+            "symbol": cfg["symbol"],
+            "gross_income": gross,
+            "deductible_expenses": expenses,
+            "net_profit": net_profit,
+            "se_taxable": se_taxable,
+            "self_employment_tax": se_tax,
+            "agi_after_half_se": agi_after_half_se,
+            "taxable_income": federal_taxable,
+            "federal_tax": federal_tax,
+            "tax_before_credit": total_tax,
+            "tax_credit": credit,
+            "tax_payable": payable,
+            "position": _tax_position(payable),
+            "brackets": brackets,
+            "steps": steps,
+            "rules_version": TAX_RULES_VERSION,
+            "disclaimer": _INTERNATIONAL_DISCLAIMER,
+        }
+
+    # code == "SG": IRAS Resident chargeable income -> 0%/2%/3.5%/7%/11.5% brackets
+    chargeable_income = max(gross - expenses, 0)
+    tax_before_credit, brackets = _apply_progressive_brackets(chargeable_income, SG_IRAS_BRACKETS)
+    payable = tax_before_credit - credit
+    steps = [
+        {"step": "Gross income", "formula": "annual freelance gross (SGD)", "value": gross},
+        {"step": "Chargeable income", "formula": "max(gross - deductible_expenses, 0)", "value": chargeable_income},
+        {"step": "IRAS resident tax", "formula": "progressive brackets (0%/2%/3.5%/7%/11.5%)", "value": tax_before_credit},
+        {"step": "Tax payable", "formula": "tax_before_credit - tax_credit", "value": payable},
+    ]
+    return {
+        "country_code": code,
+        "currency": cfg["currency"],
+        "symbol": cfg["symbol"],
+        "gross_income": gross,
+        "deductible_expenses": expenses,
+        "taxable_income": chargeable_income,
+        "tax_before_credit": tax_before_credit,
+        "tax_credit": credit,
+        "tax_payable": payable,
+        "position": _tax_position(payable),
+        "brackets": brackets,
+        "steps": steps,
+        "rules_version": TAX_RULES_VERSION,
+        "disclaimer": _INTERNATIONAL_DISCLAIMER,
+    }

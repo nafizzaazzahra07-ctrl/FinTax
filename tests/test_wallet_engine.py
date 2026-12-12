@@ -238,6 +238,96 @@ def test_validation_rejects_float_and_invalid_inputs():
     with pytest.raises(ValueError):
         we.propose_income_allocation(100_000, "invalid_category")
     with pytest.raises(ValueError):
+        we.propose_income_allocation(100_000, "taxable_gross", country_code="JP")
+    with pytest.raises(ValueError):
         we.record_personal_expense(0, "needs")
     with pytest.raises(ValueError):
         we.record_personal_expense(50_000, "unknown_bucket")
+
+
+def test_multi_jurisdiction_us_default_reserve_and_threshold():
+    assert "calculate_global_freelance_tax" in TOOLS
+    tb = LocalToolbox()
+
+    # US default reserve 25.0%
+    p_us = tb.call(
+        "propose_income_allocation",
+        {"amount": 10_000, "income_category": "taxable_gross", "description": "US Client", "country_code": "US"},
+    )
+    assert p_us["country_code"] == "US"
+    assert p_us["currency"] == "USD"
+    assert p_us["symbol"] == "$"
+    assert p_us["reserve_rate_pct"] == "25.0"
+    assert p_us["tax_reserve_add"] == 2_500
+    assert p_us["net_disposable"] == 7_500
+    assert p_us["allocation"] == {
+        "tax_reserve": 2_500,
+        "needs": 4_125,
+        "safety_growth": 1_875,
+        "wants": 1_500,
+    }
+    assert all("[US]" in entry for entry in p_us["activity_log"])
+
+    ex_us = tb.call("authorize_income_allocation", {"proposal_id": p_us["proposal_id"], "approved": True})
+    assert ex_us["status"] == "EXECUTED"
+    assert ex_us["country_code"] == "US"
+    assert all("[US]" in entry for entry in ex_us["activity_log"])
+
+    st_us = tb.call("get_wallet_and_tax_status", {"country_code": "US"})
+    assert st_us["country_code"] == "US"
+    assert st_us["currency"] == "USD"
+    assert st_us["symbol"] == "$"
+    assert st_us["tax_free_threshold"] == 14_600
+    assert st_us["ytd_taxable_gross"] == 10_000
+    assert st_us["threshold_remaining"] == 4_600
+    assert st_us["threshold_status"] == "BELOW_THRESHOLD"
+    assert all("[US]" in entry for entry in st_us["activity_log"])
+
+    tax_us = tb.call(
+        "calculate_global_freelance_tax",
+        {"country_code": "US", "gross_income": 80_000, "deductible_expenses": 10_000},
+    )
+    assert tax_us["tax_payable"] == 16_043
+    assert all("[US]" in entry for entry in tax_us["activity_log"])
+
+
+def test_multi_jurisdiction_sg_default_reserve_threshold_and_guardrail():
+    tb = LocalToolbox()
+
+    # SG default reserve 5.0%
+    p_sg = tb.call(
+        "propose_income_allocation",
+        {"amount": 25_000, "income_category": "taxable_gross", "description": "SG Retainer", "country_code": "SG"},
+    )
+    assert p_sg["country_code"] == "SG"
+    assert p_sg["currency"] == "SGD"
+    assert p_sg["symbol"] == "S$"
+    assert p_sg["reserve_rate_pct"] == "5.0"
+    assert p_sg["tax_reserve_add"] == 1_250
+    assert p_sg["net_disposable"] == 23_750
+    assert sum(p_sg["allocation"].values()) == 23_750 + 1_250
+    assert all("[SG]" in entry for entry in p_sg["activity_log"])
+
+    tb.call("authorize_income_allocation", {"proposal_id": p_sg["proposal_id"], "approved": True})
+    st_sg = tb.call("get_wallet_and_tax_status", {"country_code": "SG"})
+    assert st_sg["country_code"] == "SG"
+    assert st_sg["currency"] == "SGD"
+    assert st_sg["symbol"] == "S$"
+    assert st_sg["tax_free_threshold"] == 20_000
+    assert st_sg["threshold_excess"] == 5_000
+    assert st_sg["threshold_status"] == "ABOVE_THRESHOLD"
+    assert all("[SG]" in entry for entry in st_sg["activity_log"])
+
+    blocked_sg = tb.call(
+        "record_personal_expense",
+        {"amount": 500, "bucket": "tax_reserve", "description": "Coffee", "country_code": "SG"},
+    )
+    assert blocked_sg["status"] == "BLOCKED"
+    assert all("[SG]" in entry for entry in blocked_sg["activity_log"])
+
+    tax_sg = tb.call(
+        "calculate_global_freelance_tax",
+        {"country_code": "SG", "gross_income": 50_000, "deductible_expenses": 5_000},
+    )
+    assert tax_sg["tax_payable"] == 900
+    assert all("[SG]" in entry for entry in tax_sg["activity_log"])

@@ -16,7 +16,7 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from pathlib import Path
 from typing import Any
 
-from mcp_server.tax_rules import PTKP_BASE
+from mcp_server.tax_rules import JURISDICTION_CONFIG, PTKP_BASE, get_jurisdiction_config
 
 # ---------------------------------------------------------------------------
 # Constants & allocation ratios / Konstanta & rasio alokasi
@@ -31,8 +31,8 @@ INCOME_CATEGORIES = ("non_taxable", "taxable_withheld", "taxable_gross")
 
 NEEDS_RATE = Decimal("0.55")            # 55% kebutuhan pokok
 SAFETY_GROWTH_RATE = Decimal("0.25")    # 25% dana darurat & tabungan/investasi
-WANTS_RATE = Decimal("0.20")            # 20% sekunder/tersier (+ sisa pembulatan Rupiah)
-DEFAULT_RESERVE_PCT = Decimal("2.5")    # 2.5% cadangan pajak default (estimasi NPPN 50% x 5%)
+WANTS_RATE = Decimal("0.20")            # 20% sekunder/tersier (+ sisa pembulatan)
+DEFAULT_RESERVE_PCT = JURISDICTION_CONFIG["ID"]["default_reserve_pct"]
 PTKP_TK0_LIMIT = PTKP_BASE              # Rp54.000.000 dari mcp_server.tax_rules
 
 
@@ -43,12 +43,22 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _log_msg(action: str, detail: str) -> str:
-    return f"[{_now()}] {action}: {detail}"
+def _log_msg(action: str, detail: str, country_code: str = "ID") -> str:
+    return f"[{_now()}] [{country_code}] {action}: {detail}"
+
+
+def _fmt_money(amount: int, country_code: str = "ID") -> str:
+    """Format integer money amount using jurisdiction symbol without float."""
+    if country_code == "ID":
+        return f"Rp{amount:,}".replace(",", ".")
+    symbol = JURISDICTION_CONFIG[country_code]["symbol"]
+    if amount < 0:
+        return f"-{symbol}{abs(amount):,}"
+    return f"{symbol}{amount:,}"
 
 
 def _fmt_rp(amount: int) -> str:
-    return f"Rp{amount:,}".replace(",", ".")
+    return _fmt_money(amount, "ID")
 
 
 def _require_int(value: Any, name: str, *, min_value: int = 0) -> int:
@@ -105,6 +115,7 @@ def _db_session(db_path: str | Path | None = None):
             );
             CREATE TABLE IF NOT EXISTS proposals (
                 proposal_id TEXT PRIMARY KEY,
+                country_code TEXT NOT NULL DEFAULT 'ID',
                 amount INTEGER NOT NULL,
                 income_category TEXT NOT NULL,
                 withheld_tax INTEGER NOT NULL,
@@ -134,6 +145,9 @@ def _db_session(db_path: str | Path | None = None):
             );
             """
         )
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(proposals)").fetchall()}
+        if "country_code" not in cols:
+            conn.execute("ALTER TABLE proposals ADD COLUMN country_code TEXT NOT NULL DEFAULT 'ID'")
         for bucket in BUCKETS:
             conn.execute("INSERT OR IGNORE INTO buckets (name, balance) VALUES (?, 0)", (bucket,))
         for key in ("tax_credit_collected", "ytd_taxable_gross"):
@@ -190,11 +204,13 @@ def propose_income_allocation(
     withheld_tax: int = 0,
     description: str = "",
     tx_date: str = "",
-    reserve_rate_pct: Decimal = DEFAULT_RESERVE_PCT,
+    reserve_rate_pct: Decimal | str | int | None = None,
     db_path: str | Path | None = None,
+    country_code: str = "ID",
 ) -> dict[str, Any]:
     """Simulate 3-branch income waterfall and save as PENDING without modifying balances.
     Simulasikan alokasi pemasukan 3 cabang dan simpan berstatus PENDING tanpa mengubah saldo."""
+    code, cfg = get_jurisdiction_config(country_code)
     gross = _require_int(amount, "amount", min_value=1)
     withheld = _require_int(withheld_tax, "withheld_tax", min_value=0)
     if withheld > gross:
@@ -206,7 +222,7 @@ def propose_income_allocation(
         raise ValueError(
             f"Invalid income_category '{income_category}'. Use one of: {', '.join(INCOME_CATEGORIES)}."
         )
-    pct = _parse_pct(reserve_rate_pct)
+    pct = cfg["default_reserve_pct"] if reserve_rate_pct is None else _parse_pct(reserve_rate_pct)
 
     activity_log: list[str] = []
 
@@ -220,7 +236,8 @@ def propose_income_allocation(
             _log_msg(
                 "propose_income_allocation",
                 f"Transaksi diklasifikasikan sebagai non-objek pajak (non_taxable), "
-                f"nol potongan pajak, net_disposable={_fmt_rp(net_disposable)}.",
+                f"nol potongan pajak, net_disposable={_fmt_money(net_disposable, code)}.",
+                country_code=code,
             )
         )
     elif category == "taxable_withheld":
@@ -233,8 +250,9 @@ def propose_income_allocation(
         activity_log.append(
             _log_msg(
                 "propose_income_allocation",
-                f"Potongan PPh 21 klien {_fmt_rp(tax_credit_add)} dicatat sebagai kredit pajak "
-                f"(tax_reserve_add=Rp0), sisa bersih {_fmt_rp(net_disposable)} dialokasikan ke pos pribadi.",
+                f"Potongan pajak klien {_fmt_money(tax_credit_add, code)} dicatat sebagai kredit pajak "
+                f"(tax_reserve_add={_fmt_money(0, code)}), sisa bersih {_fmt_money(net_disposable, code)} dialokasikan ke pos pribadi.",
+                country_code=code,
             )
         )
     else:  # taxable_gross
@@ -247,12 +265,13 @@ def propose_income_allocation(
         activity_log.append(
             _log_msg(
                 "propose_income_allocation",
-                f"Dana cadangan pajak {_fmt_rp(tax_reserve_add)} ({pct}%) disisihkan off-the-top, "
-                f"sisa bersih {_fmt_rp(net_disposable)} dialokasikan ke pos pribadi.",
+                f"Dana cadangan pajak {_fmt_money(tax_reserve_add, code)} ({pct}%) disisihkan off-the-top, "
+                f"sisa bersih {_fmt_money(net_disposable, code)} dialokasikan ke pos pribadi.",
+                country_code=code,
             )
         )
 
-    # Pembagian pos pribadi: sisa pembulatan Rupiah diserap oleh wants agar total tepat 100%
+    # Pembagian pos pribadi: sisa pembulatan diserap oleh wants agar total tepat 100%
     needs = _mul_floor(net_disposable, NEEDS_RATE)
     safety_growth = _mul_floor(net_disposable, SAFETY_GROWTH_RATE)
     wants = net_disposable - needs - safety_growth
@@ -263,14 +282,14 @@ def propose_income_allocation(
         conn.execute(
             """
             INSERT INTO proposals (
-                proposal_id, amount, income_category, withheld_tax, reserve_rate_pct,
+                proposal_id, country_code, amount, income_category, withheld_tax, reserve_rate_pct,
                 tax_reserve_add, tax_credit_add, ytd_gross_add, net_disposable,
                 needs_add, safety_growth_add, wants_add,
                 description, tx_date, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
             """,
             (
-                proposal_id, gross, category, withheld, str(pct),
+                proposal_id, code, gross, category, withheld, str(pct),
                 tax_reserve_add, tax_credit_add, ytd_gross_add, net_disposable,
                 needs, safety_growth, wants,
                 description, tx_date, created_at,
@@ -284,13 +303,17 @@ def propose_income_allocation(
     activity_log.append(
         _log_msg(
             "propose_income_allocation",
-            f"Proposal {proposal_id} disimpan berstatus PENDING (needs={_fmt_rp(needs)}, "
-            f"safety_growth={_fmt_rp(safety_growth)}, wants={_fmt_rp(wants)}); saldo belum berubah.",
+            f"Proposal {proposal_id} disimpan berstatus PENDING (needs={_fmt_money(needs, code)}, "
+            f"safety_growth={_fmt_money(safety_growth, code)}, wants={_fmt_money(wants, code)}); saldo belum berubah.",
+            country_code=code,
         )
     )
 
     return {
         "proposal_id": proposal_id,
+        "country_code": code,
+        "currency": cfg["currency"],
+        "symbol": cfg["symbol"],
         "status": "PENDING",
         "requires_approval": True,
         "income_category": category,
@@ -336,6 +359,7 @@ def authorize_income_allocation(
         if row["status"] != "PENDING":
             raise ValueError(f"Proposal '{pid}' is already {row['status']} and cannot be re-authorized.")
 
+        code, cfg = get_jurisdiction_config(row["country_code"] or "ID")
         resolved_at = _now()
         if approved:
             increments = {
@@ -372,8 +396,9 @@ def authorize_income_allocation(
                 _log_msg(
                     "authorize_income_allocation",
                     f"Proposal {pid} disetujui (EXECUTED): saldo 4 kantong, "
-                    f"tax_credit_collected (+{_fmt_rp(int(row['tax_credit_add']))}), dan "
-                    f"ytd_taxable_gross (+{_fmt_rp(int(row['ytd_gross_add']))}) diperbarui.",
+                    f"tax_credit_collected (+{_fmt_money(int(row['tax_credit_add']), code)}), dan "
+                    f"ytd_taxable_gross (+{_fmt_money(int(row['ytd_gross_add']), code)}) diperbarui.",
+                    country_code=code,
                 )
             )
         else:
@@ -395,6 +420,7 @@ def authorize_income_allocation(
                 _log_msg(
                     "authorize_income_allocation",
                     f"Proposal {pid} ditolak (REJECTED); saldo kantong tidak berubah.",
+                    country_code=code,
                 )
             )
 
@@ -403,6 +429,9 @@ def authorize_income_allocation(
 
     return {
         "proposal_id": pid,
+        "country_code": code,
+        "currency": cfg["currency"],
+        "symbol": cfg["symbol"],
         "status": status,
         "approved": approved,
         "applied_allocation": applied,
@@ -419,9 +448,11 @@ def record_personal_expense(
     description: str = "",
     tx_date: str = "",
     db_path: str | Path | None = None,
+    country_code: str = "ID",
 ) -> dict[str, Any]:
     """Record personal expense from needs/wants/safety_growth; hard-blocks tax_reserve.
     Catat pengeluaran dari needs/wants/safety_growth; blokir keras kantong tax_reserve."""
+    code, cfg = get_jurisdiction_config(country_code)
     expense_amt = _require_int(amount, "amount", min_value=1)
     if not isinstance(bucket, str) or not bucket.strip():
         raise ValueError("bucket must be a non-empty string.")
@@ -438,6 +469,9 @@ def record_personal_expense(
             )
             balances = _read_balances(conn)
         return {
+            "country_code": code,
+            "currency": cfg["currency"],
+            "symbol": cfg["symbol"],
             "status": "BLOCKED",
             "allowed": False,
             "bucket": target,
@@ -448,7 +482,11 @@ def record_personal_expense(
             "warnings": [guardrail_msg],
             "balances": balances,
             "activity_log": [
-                _log_msg("record_personal_expense", f"BLOCKED: percobaan penarikan {_fmt_rp(expense_amt)} dari tax_reserve ditolak.")
+                _log_msg(
+                    "record_personal_expense",
+                    f"BLOCKED: percobaan penarikan {_fmt_money(expense_amt, code)} dari tax_reserve ditolak.",
+                    country_code=code,
+                )
             ],
         }
 
@@ -472,20 +510,24 @@ def record_personal_expense(
     activity_log = [
         _log_msg(
             "record_personal_expense",
-            f"Pengeluaran {_fmt_rp(expense_amt)} dicatat pada kantong '{target}' "
-            f"(saldo {_fmt_rp(prev_balance)} -> {_fmt_rp(new_balance)}).",
+            f"Pengeluaran {_fmt_money(expense_amt, code)} dicatat pada kantong '{target}' "
+            f"(saldo {_fmt_money(prev_balance, code)} -> {_fmt_money(new_balance, code)}).",
+            country_code=code,
         )
     ]
 
     if overspent:
         alert = (
-            f"OVERSPENDING_ALERT: pengeluaran {_fmt_rp(expense_amt)} melebihi saldo '{target}' "
-            f"({_fmt_rp(prev_balance)}), defisit {_fmt_rp(shortfall)}."
+            f"OVERSPENDING_ALERT: pengeluaran {_fmt_money(expense_amt, code)} melebihi saldo '{target}' "
+            f"({_fmt_money(prev_balance, code)}), defisit {_fmt_money(shortfall, code)}."
         )
         warnings.append(alert)
-        activity_log.append(_log_msg("record_personal_expense", alert))
+        activity_log.append(_log_msg("record_personal_expense", alert, country_code=code))
 
     return {
+        "country_code": code,
+        "currency": cfg["currency"],
+        "symbol": cfg["symbol"],
         "status": "RECORDED",
         "allowed": True,
         "bucket": target,
@@ -502,9 +544,15 @@ def record_personal_expense(
     }
 
 
-def get_wallet_and_tax_status(db_path: str | Path | None = None) -> dict[str, Any]:
-    """Return 4-bucket balances, safe_to_spend, tax metrics, and distance to PTKP TK/0.
-    Kembalikan saldo 4 kantong, safe_to_spend, kredit pajak, ytd_taxable_gross, dan jarak ke PTKP TK/0."""
+def get_wallet_and_tax_status(
+    db_path: str | Path | None = None,
+    country_code: str = "ID",
+) -> dict[str, Any]:
+    """Return 4-bucket balances, safe_to_spend, tax metrics, and distance to jurisdiction tax-free threshold.
+    Kembalikan saldo 4 kantong, safe_to_spend, kredit pajak, ytd_taxable_gross, dan jarak ke batas bebas pajak."""
+    code, cfg = get_jurisdiction_config(country_code)
+    threshold = int(cfg["tax_free_threshold"])
+
     with _db_session(db_path) as conn:
         balances = _read_balances(conn)
         metrics = _read_metrics(conn)
@@ -516,36 +564,48 @@ def get_wallet_and_tax_status(db_path: str | Path | None = None) -> dict[str, An
     tax_credit_collected = metrics["tax_credit_collected"]
     ytd_taxable_gross = metrics["ytd_taxable_gross"]
 
-    # Jarak positif = masih di bawah batas PTKP TK/0; negatif = sudah melewati batas PTKP TK/0
-    ptkp_distance = PTKP_TK0_LIMIT - ytd_taxable_gross
-    ptkp_remaining = max(ptkp_distance, 0)
-    ptkp_excess = max(-ptkp_distance, 0)
-    if ytd_taxable_gross < PTKP_TK0_LIMIT:
+    # Jarak positif = masih di bawah batas bebas pajak; negatif = sudah melewati batas bebas pajak
+    distance = threshold - ytd_taxable_gross
+    remaining = max(distance, 0)
+    excess = max(-distance, 0)
+    if ytd_taxable_gross < threshold:
+        threshold_status = "BELOW_THRESHOLD"
         ptkp_status = "BELOW_PTKP_TK0"
-    elif ytd_taxable_gross == PTKP_TK0_LIMIT:
+    elif ytd_taxable_gross == threshold:
+        threshold_status = "AT_THRESHOLD"
         ptkp_status = "AT_PTKP_TK0"
     else:
+        threshold_status = "ABOVE_THRESHOLD"
         ptkp_status = "ABOVE_PTKP_TK0"
 
     activity_log = [
         _log_msg(
             "get_wallet_and_tax_status",
-            f"Status ledger dibaca: safe_to_spend={_fmt_rp(safe_to_spend)}, "
-            f"tax_reserve={_fmt_rp(balances['tax_reserve'])}, "
-            f"tax_credit_collected={_fmt_rp(tax_credit_collected)}, "
-            f"ytd_taxable_gross={_fmt_rp(ytd_taxable_gross)} ({ptkp_status}).",
+            f"Status ledger dibaca: safe_to_spend={_fmt_money(safe_to_spend, code)}, "
+            f"tax_reserve={_fmt_money(balances['tax_reserve'], code)}, "
+            f"tax_credit_collected={_fmt_money(tax_credit_collected, code)}, "
+            f"ytd_taxable_gross={_fmt_money(ytd_taxable_gross, code)} ({threshold_status}).",
+            country_code=code,
         )
     ]
 
     return {
+        "country_code": code,
+        "currency": cfg["currency"],
+        "symbol": cfg["symbol"],
         "balances": balances,
         "safe_to_spend": safe_to_spend,
         "tax_credit_collected": tax_credit_collected,
         "ytd_taxable_gross": ytd_taxable_gross,
-        "ptkp_tk0_limit": PTKP_TK0_LIMIT,
-        "ptkp_distance": ptkp_distance,
-        "ptkp_remaining": ptkp_remaining,
-        "ptkp_excess": ptkp_excess,
+        "tax_free_threshold": threshold,
+        "threshold_distance": distance,
+        "threshold_remaining": remaining,
+        "threshold_excess": excess,
+        "threshold_status": threshold_status,
+        "ptkp_tk0_limit": threshold,
+        "ptkp_distance": distance,
+        "ptkp_remaining": remaining,
+        "ptkp_excess": excess,
         "ptkp_status": ptkp_status,
         "pending_proposals_count": pending_count,
         "disclaimer": "Estimate only, not tax advice. / Hanya estimasi, bukan nasihat pajak.",

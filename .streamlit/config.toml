@@ -64,5 +64,8 @@ borderColor = "#263041"
 primaryColor = "#2563EB"
 linkColor = "#60A5FA"
 
+[client]
+toolbarMode = "minimal"
+
 [server]
 maxUploadSize = 5

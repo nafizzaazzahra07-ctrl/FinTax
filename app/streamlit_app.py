@@ -41,6 +41,18 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
+st.html(
+    """
+<style>
+[data-testid="stToolbar"],
+#MainMenu {
+    display: none !important;
+    visibility: hidden !important;
+}
+</style>
+"""
+)
+
 JURISDICTION_OPTIONS = ["ID", "US", "SG"]
 JURISDICTION_NAMES = {
     "ID": "Indonesia (IDR)",

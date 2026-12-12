@@ -1,0 +1,148 @@
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-heading: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-primary: oklch(0.2077 0.0398 265.75);
+  --color-on-primary: oklch(1 0 0);
+  --color-secondary: oklch(0.2795 0.0368 260.03);
+  --color-accent: oklch(0.7227 0.192 149.58);
+  --color-accent-foreground: oklch(0.145 0.03 150);
+  --color-background: oklch(0.1288 0.0406 264.7);
+  --color-foreground: oklch(0.9842 0.0034 247.86);
+  --color-muted: oklch(0.2396 0.0332 273.5);
+  --color-muted-foreground: oklch(0.755 0.028 258);
+  --color-border: oklch(0.3717 0.0392 257.29);
+  --color-destructive: oklch(0.6368 0.2078 25.33);
+  --color-ring: oklch(0.7227 0.192 149.58);
+
+  --color-surface: oklch(0.1705 0.033 264);
+  --color-surface-2: oklch(0.2055 0.032 264);
+  --color-warning: oklch(0.822 0.148 84.5);
+  --color-info: oklch(0.735 0.132 245);
+
+  --color-bucket-tax: oklch(0.802 0.142 84);
+  --color-bucket-needs: oklch(0.76 0.168 150);
+  --color-bucket-growth: oklch(0.735 0.128 240);
+  --color-bucket-wants: oklch(0.73 0.148 305);
+
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+
+  --shadow-panel: 0 1px 0 0 oklch(1 0 0 / 5%) inset, 0 18px 40px -20px oklch(0 0 0 / 70%);
+  --shadow-glow: 0 0 0 1px oklch(0.7227 0.192 149.58 / 25%), 0 12px 30px -12px oklch(0.7227 0.192 149.58 / 35%);
+
+  --animate-rise: rise 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-fade: fade 300ms ease both;
+  --animate-pulse-dot: pulse-dot 2.4s ease-in-out infinite;
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+@keyframes indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-background);
+  color: var(--color-foreground);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: oklch(0.7227 0.192 149.58 / 30%);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.app-shell-bg {
+  background-color: var(--color-background);
+  background-image:
+    radial-gradient(1100px 620px at 8% -8%, oklch(0.7227 0.192 149.58 / 9%), transparent 60%),
+    radial-gradient(900px 520px at 100% -4%, oklch(0.735 0.128 240 / 8%), transparent 58%),
+    linear-gradient(to bottom, oklch(0.1705 0.033 264 / 40%), transparent 420px);
+}
+
+.app-shell-bg::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, oklch(1 0 0 / 3%) 1px, transparent 1px),
+    linear-gradient(to bottom, oklch(1 0 0 / 3%) 1px, transparent 1px);
+  background-size: 48px 48px;
+  -webkit-mask-image: radial-gradient(circle at 50% 0%, black, transparent 72%);
+  mask-image: radial-gradient(circle at 50% 0%, black, transparent 72%);
+}
+
+.scroll-slim {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}
+
+.scroll-slim::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+.scroll-slim::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.scroll-slim::-webkit-scrollbar-thumb:hover {
+  background: oklch(0.5 0.03 257);
+  background-clip: content-box;
+}
+
+.scroll-slim::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 120ms !important;
+    scroll-behavior: auto !important;
+  }
+  .animate-rise {
+    animation: fade 200ms ease both;
+  }
+}

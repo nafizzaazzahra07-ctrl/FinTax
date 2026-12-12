@@ -1,0 +1,72 @@
+{
+  "_meta": {
+    "source": "PER-17/PJ/2015 Lampiran I (https://pajak.go.id/id/peraturan-direktur-jenderal-pajak-nomor-17pj2015)",
+    "note_en": "norma_pct is null where no figure has been found. Filled values come from a SECONDARY source (Gadjian blog, 2021) quoting Lampiran I - verified=false until YOU confirm them in the official annex. Never guess.",
+    "note_id": "norma_pct null jika angka belum ditemukan. Angka terisi berasal dari sumber SEKUNDER (blog Gadjian, 2021) yang mengutip Lampiran I - verified=false sampai KAMU cek di lampiran resmi.",
+    "region_groups": [
+      "provincial_capitals_10",
+      "other_provincial_capitals",
+      "other_regions"
+    ]
+  },
+  "professions": [
+    {
+      "code": "it_consultant",
+      "label": "Programmer / IT Consultant",
+      "klu": "62010 Kegiatan Pemrograman Komputer",
+      "norma_pct": {
+        "provincial_capitals_10": 50,
+        "other_provincial_capitals": 50,
+        "other_regions": 50
+      },
+      "verified": false,
+      "source": "secondary: gadjian.com 2021 (web developer)"
+    },
+    {
+      "code": "designer",
+      "label": "Graphic / UI Designer",
+      "klu": "74100 Jasa Perancangan Khusus",
+      "norma_pct": {
+        "provincial_capitals_10": 32,
+        "other_provincial_capitals": 31,
+        "other_regions": 29
+      },
+      "verified": false,
+      "source": "secondary: gadjian.com 2021 (graphic designer)"
+    },
+    {
+      "code": "photographer",
+      "label": "Photographer / Videographer",
+      "klu": "CHECK-ANNEX",
+      "norma_pct": {
+        "provincial_capitals_10": 50,
+        "other_provincial_capitals": 50,
+        "other_regions": 50
+      },
+      "verified": false,
+      "source": "secondary: gadjian.com 2021 (freelance photographer; confirm KLU 74201?)"
+    },
+    {
+      "code": "writer",
+      "label": "Writer / Translator",
+      "klu": "CHECK-ANNEX",
+      "norma_pct": {
+        "provincial_capitals_10": null,
+        "other_provincial_capitals": null,
+        "other_regions": null
+      },
+      "verified": false
+    },
+    {
+      "code": "content_creator",
+      "label": "Content Creator (map to the closest KLU, confirm with DJP)",
+      "klu": "CHECK-ANNEX",
+      "norma_pct": {
+        "provincial_capitals_10": null,
+        "other_provincial_capitals": null,
+        "other_regions": null
+      },
+      "verified": false
+    }
+  ]
+}

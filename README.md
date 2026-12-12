@@ -111,7 +111,9 @@ app/            streamlit_app.py
 app_cloud.py    FastAPI REST + mounted MCP endpoint
 mcp_server/     tax_rules.py | classify_rules.py | wallet_engine.py | tools.py | server.py | norma_data.json
 agent/          orchestrator.py | cashflow_agent.py | llm.py | toolbox.py | sandbox.py | runlog.py | export.py | ingest_script.py
+frontend/       Vite + React/TypeScript dashboard (index.html, package.json, src/, public/)
 sample_data/    freelancer_clean.csv | freelancer_edge_cases.csv | sme_mixed_account.csv
+scripts/        check_sandcovery.py
 tests/          test_tax_rules.py | test_wallet_engine.py | test_pipeline.py
 docs/           SCOPE_AND_ALGORITHM.md | SANDCOVERY_AND_WELLKNOWN.md
 Dockerfile      .github/workflows/ci.yml (pytest on push / PR)

@@ -1,226 +1,641 @@
 """
-streamlit_app.py - FinTax-agent UI. Agent console, not a chatbot.
-UI FinTax-agent. Konsol agent, bukan chatbot.
-Tabs: Run (live timeline) | Review (human-in-the-loop) | Result | Activity log
+streamlit_app.py - FinTax — Autonomous Tax & Cashflow Guardrail Dashboard.
+Polished dark-mode Streamlit UI calling deterministic Python functions from mcp_server/tools.py directly.
 Run: streamlit run app/streamlit_app.py
 """
-import json
-import os
-import sys
-from pathlib import Path
+from __future__ import annotations
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+import json
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 
-# Local: load keys from .env (see .env.example). / Lokal: baca kunci dari .env.
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 try:
     from dotenv import load_dotenv
+
     load_dotenv(ROOT / ".env")
 except ImportError:
     pass
 
-# Streamlit Cloud: copy secrets into env so the agent code stays framework-agnostic.
-try:
-    for _k in ("GEMINI_API_KEY", "GEMINI_MODEL", "TOOLBOX", "MCP_URL", "SANDBOX",
-               "SANDCOVERY_API_KEY", "SANDCOVERY_SLUG"):
-        if _k in st.secrets:
-            os.environ[_k] = str(st.secrets[_k])
-except Exception:
-    pass
+from mcp_server.tax_rules import JURISDICTION_CONFIG
+from mcp_server.tools import (
+    authorize_income_allocation,
+    calculate_global_freelance_tax,
+    get_wallet_and_tax_status,
+    propose_income_allocation,
+    record_personal_expense,
+)
 
-from agent import export, runlog
-from agent.llm import GeminiAgent
-from agent.orchestrator import Settings, recompute, run_pipeline
-from agent.sandbox import get_runner
-from agent.toolbox import get_toolbox
-from mcp_server import tax_rules as tr
-from mcp_server.classify_rules import LABELS, REVIEW
+st.set_page_config(
+    page_title="FinTax — Autonomous tax & cashflow guardrail",
+    page_icon=":material/shield:",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
-st.set_page_config(page_title="FinTax-agent", page_icon="🧾", layout="wide")
-st.markdown("""<style>
-.block-container{padding-top:1.4rem}
-.step{border:1px solid #30363d;border-radius:10px;padding:.55rem .8rem;margin:.3rem 0;background:#161B22}
-.step b{color:#E6EDF3}.muted{color:#8b949e;font-size:.82rem}
-.pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:.72rem;background:#1f6feb33;color:#79c0ff}
-</style>""", unsafe_allow_html=True)
+JURISDICTION_OPTIONS = ["ID", "US", "SG"]
+JURISDICTION_NAMES = {
+    "ID": "Indonesia (IDR)",
+    "US": "United States (USD)",
+    "SG": "Singapore (SGD)",
+}
+THRESHOLD_TITLES = {
+    "ID": "PTKP TK/0 limit",
+    "US": "Standard deduction",
+    "SG": "IRAS 0% tax-free bracket",
+}
+CATEGORY_OPTIONS = ["taxable_gross", "taxable_withheld", "non_taxable"]
+CATEGORY_LABELS = {
+    "taxable_gross": "Taxable gross",
+    "taxable_withheld": "Taxable withheld",
+    "non_taxable": "Non-taxable",
+}
+CATEGORY_HELP = {
+    "taxable_gross": "Freelance, service, or sales income not yet taxed; reserves Tax Reserve off-the-top.",
+    "taxable_withheld": "Salary or client honor already withheld for tax; records tax credit without extra reserve.",
+    "non_taxable": "Family transfer, gift, refund, or own-account transfer; 0% tax reserve.",
+}
+BUCKET_OPTIONS = ["needs", "wants", "safety_growth", "tax_reserve"]
+BUCKET_LABELS = {
+    "needs": "Needs (55%)",
+    "wants": "Wants (20%)",
+    "safety_growth": "Safety & growth (25%)",
+    "tax_reserve": "Tax reserve (locked)",
+}
 
-ICON = {"done": "✅", "running": "⏳", "error": "❌", "skipped": "⏭️"}
-SAMPLES = {p.name: p for p in sorted((ROOT / "sample_data").glob("*.csv"))}
+
+def fmt_money(amount: int, country_code: str) -> str:
+    """Format an integer monetary amount for ID, US, or SG without float math."""
+    code = country_code.upper()
+    sign = "-" if amount < 0 else ""
+    if code == "ID":
+        return f"{sign}Rp{abs(amount):,}".replace(",", ".")
+    symbol = JURISDICTION_CONFIG.get(code, JURISDICTION_CONFIG["ID"])["symbol"]
+    return f"{sign}{symbol}{abs(amount):,}"
 
 
-def rp(n) -> str:
-    return "Rp" + f"{int(n):,}".replace(",", ".")
+def append_audit_logs(entries: list[str] | None) -> None:
+    """Append activity_log lines chronologically without duplicating identical entries."""
+    if not entries:
+        return
+    logs: list[str] = st.session_state.setdefault("audit_log", [])
+    for item in entries:
+        if item not in logs:
+            logs.append(item)
 
 
-def timeline_html(steps) -> str:
-    out = []
-    for s in steps:
-        via = f' <span class="pill">{s["via"]}</span>' if s.get("via") else ""
-        out.append(f'<div class="step">{ICON.get(s["status"], "•")} <b>{s["name"]}</b>{via}'
-                   f' <span class="muted">· {s.get("tool", "")} · {s["duration_ms"]} ms</span></div>')
-    return "".join(out)
-
-
-# ---------------------------------------------------------------- sidebar
-llm = GeminiAgent()
-with st.sidebar:
-    st.title("🧾 FinTax-agent")
-    st.caption("Estimate only, not tax advice. / Hanya estimasi.")
-    st.subheader("Settings")
-    ptkp = st.selectbox("PTKP status", [f"{k}/{d}" for k in ("TK", "K") for d in range(4)], index=0)
-    profs = tr.list_professions()
-    prof_label = {p["code"]: f'{p["label"]}{"" if p["has_norma"] else " (norma missing)"}' for p in profs}
-    profession = st.selectbox("Profession", list(prof_label), format_func=prof_label.get)
-    region = st.selectbox("Region group (NPPN)", ["provincial_capitals_10", "other_provincial_capitals", "other_regions"],
-                          help="PER-17/PJ/2015 Pasal 4: 10 provincial capitals / other capitals / other regions")
-    credit = st.number_input("Tax credit: withholding slips (Rp)", min_value=0, step=500_000, value=0)
-    annualize = st.checkbox("Annualize if statement < 12 months", value=False)
-    with st.expander("Advanced"):
-        use_override = st.checkbox("Manual norma % (demo only)", value=False)
-        norm_pct = st.number_input("Norma %", min_value=1.0, max_value=100.0, value=50.0, disabled=not use_override)
-        use_ai = st.checkbox("Use Gemini for ambiguous rows", value=llm.available, disabled=not llm.available)
-    st.caption(("🟢 Gemini key found" if llm.available else "🟡 No Gemini key: rules + human review mode")
-               + f" · toolbox: `{os.getenv('TOOLBOX', 'mcp')}`")
-    st.divider()
-    st.subheader("Run history")
-    hist = runlog.list_runs()
-    if not hist:
-        st.caption("No runs yet.")
-    for h in hist[:8]:
-        label = f'{h["run_id"][:13]} · {h["meta"].get("filename", "?")}'
-        if st.button(label, key="h" + h["run_id"], width="stretch",
-                     help=f'gross {rp(h["gross"] or 0)} · best: {h.get("mode")}'):
-            st.session_state["result"] = runlog.load_result(h["run_id"])
-            st.rerun()
-
-settings = Settings(ptkp_status=ptkp, profession=profession, region_group=region, tax_credit=int(credit),
-                    norm_rate_override=(norm_pct / 100 if use_override else None),
-                    annualize=annualize, use_ai=use_ai)
-result = st.session_state.get("result")
-
-tab_run, tab_review, tab_result, tab_log = st.tabs(["▶ Run", "🔎 Review", "📊 Result", "🧾 Activity log"])
-
-# ---------------------------------------------------------------- Run
-with tab_run:
-    st.subheader("1 · Give the agent a bank statement")
-    src = st.radio("Source", ["Sample dataset", "Upload CSV"], horizontal=True)
-    data, fname = None, None
-    if src == "Sample dataset":
-        fname = st.selectbox("Sample", list(SAMPLES))
-        data = SAMPLES[fname].read_bytes()
+def format_audit_line(idx: int, entry: str) -> str:
+    """Render an activity_log entry with a semantic status badge and monospace text."""
+    if "BLOCKED" in entry or "OVERSPENDING_ALERT" in entry:
+        badge = ":red-badge[Blocked]" if "BLOCKED" in entry else ":orange-badge[Alert]"
+    elif "EXECUTED" in entry:
+        badge = ":green-badge[Executed]"
+    elif "REJECTED" in entry:
+        badge = ":gray-badge[Rejected]"
+    elif "PENDING" in entry:
+        badge = ":orange-badge[Pending]"
     else:
-        up = st.file_uploader("CSV with date, description, amount, type (CR/DB)", type=["csv"])
-        if up:
-            data, fname = up.getvalue(), up.name
-    st.caption("Columns are auto-detected (English/Indonesian). Amounts like `Rp 15.000.000` are supported.")
-    go = st.button("🚀 Run agent", type="primary", disabled=data is None)
-    live = st.empty()
-    if go:
-        steps_seen: dict[int, dict] = {}
+        badge = ":blue-badge[Event]"
+    safe_entry = entry.replace("`", "'")
+    return f"`#{idx:03d}` {badge} `{safe_entry}`"
 
-        def on_event(step):
-            steps_seen[id(step)] = step
-            live.markdown(timeline_html(list(steps_seen.values())), unsafe_allow_html=True)
 
-        try:
-            with st.spinner("Agent running…"):
-                st.session_state["result"] = run_pipeline(data, fname, settings, get_runner(), get_toolbox(),
-                                                          llm if use_ai else None, on_event)
-            result = st.session_state["result"]
-            st.success("Done. See Review / Result / Activity log.")
-        except Exception as e:  # noqa: BLE001
-            st.error(f"Run failed: {type(e).__name__}: {e}")
-    elif result:
-        live.markdown(timeline_html(result["log"]), unsafe_allow_html=True)
+def init_state() -> None:
+    """Initialize session state keys in one place."""
+    st.session_state.setdefault("country_code", "ID")
+    st.session_state.setdefault("audit_log", [])
+    st.session_state.setdefault("pending_proposal", None)
+    st.session_state.setdefault("last_auth_result", None)
+    st.session_state.setdefault("last_expense_result", None)
+    st.session_state.setdefault("last_tax_estimate", None)
 
-# ---------------------------------------------------------------- Review
-with tab_review:
-    if not result:
-        st.info("Run the agent first.")
-    else:
-        st.subheader("2 · Review classification (human-in-the-loop)")
-        only = st.toggle("Show only rows needing review", value=any(r["label"] == REVIEW for r in result["rows"]))
-        df = pd.DataFrame(result["rows"])
-        view = df[df["label"] == REVIEW] if only else df
-        cols = ["row", "date", "description", "type", "amount", "label", "confidence", "source", "reason"]
-        edited = st.data_editor(
-            view[cols], hide_index=True, width="stretch", key=f'ed-{result["run_id"]}-{only}',
-            disabled=[c for c in cols if c not in ("amount", "label")],
-            column_config={
-                "label": st.column_config.SelectboxColumn("label", options=LABELS, required=True),
-                "amount": st.column_config.NumberColumn("amount (Rp)", min_value=0, step=1000, format="%d"),
-                "confidence": st.column_config.ProgressColumn("confidence", min_value=0, max_value=1, format="%.2f"),
-            })
-        st.caption("Rows labelled NEEDS_REVIEW are excluded from the tax base until you decide. "
-                   "For foreign-currency rows, set the amount to the IDR value using the official tax exchange rate (KMK).")
-        if st.button("✅ Apply changes & recompute"):
-            merged = {r["row"]: {"row": r["row"], "label": r["label"], "amount": r["amount"]} for r in result["rows"]}
-            for _, e in edited.iterrows():
-                merged[int(e["row"])] = {"row": int(e["row"]), "label": e["label"], "amount": int(e["amount"])}
-            try:
-                st.session_state["result"] = recompute(result, list(merged.values()), settings, get_toolbox(),
-                                                       llm if use_ai else None)
+
+init_state()
+
+# ---------------------------------------------------------------------------
+# 1. Top Header with Jurisdiction Selector & Engine Online Badge
+# ---------------------------------------------------------------------------
+with st.container(border=True):
+    with st.container(horizontal=True, vertical_alignment="center"):
+        with st.container(gap=None):
+            st.title(
+                "FinTax — Autonomous tax & cashflow guardrail",
+                icon=":material/shield:",
+                anchor=False,
+            )
+            st.caption(
+                "Deterministic neuro-symbolic tax estimation, waterfall budgeting, and ledger guardrails via local MCP tools"
+            )
+        with st.container(
+            horizontal=True,
+            horizontal_alignment="right",
+            vertical_alignment="center",
+            width="content",
+        ):
+            st.badge("Engine online", icon=":material/check_circle:", color="green")
+            selected_country = st.segmented_control(
+                "Jurisdiction",
+                options=JURISDICTION_OPTIONS,
+                default=st.session_state["country_code"],
+                required=True,
+                key="jurisdiction_selector",
+                label_visibility="collapsed",
+            )
+
+country_code: str = selected_country or "ID"
+st.session_state["country_code"] = country_code
+
+wallet_status = get_wallet_and_tax_status(country_code=country_code)
+if not st.session_state["audit_log"]:
+    append_audit_logs(wallet_status.get("activity_log"))
+
+balances = wallet_status["balances"]
+default_reserve_pct = str(JURISDICTION_CONFIG[country_code]["default_reserve_pct"])
+
+# ---------------------------------------------------------------------------
+# 2. 4 Main Metric Cards + Tax-Free Threshold Progress Bar & Tax Credits
+# ---------------------------------------------------------------------------
+with st.grid(4, gap="medium"):
+    st.metric(
+        "Tax reserve locked",
+        fmt_money(balances["tax_reserve"], country_code),
+        f"Locked · {default_reserve_pct}% reserve",
+        delta_color="red",
+        delta_arrow="off",
+        icon=":material/lock:",
+        border=True,
+        height="stretch",
+        help="Protected tax reserve bucket; personal expenses from this bucket are hard-blocked.",
+    )
+    st.metric(
+        "Needs 55%",
+        fmt_money(balances["needs"], country_code),
+        "55% essential living",
+        delta_color="blue",
+        delta_arrow="off",
+        icon=":material/home:",
+        border=True,
+        height="stretch",
+    )
+    st.metric(
+        "Safety & growth 25%",
+        fmt_money(balances["safety_growth"], country_code),
+        "25% emergency & savings",
+        delta_color="green",
+        delta_arrow="off",
+        icon=":material/savings:",
+        border=True,
+        height="stretch",
+    )
+    st.metric(
+        "Wants 20%",
+        fmt_money(balances["wants"], country_code),
+        "20% discretionary",
+        delta_color="orange",
+        delta_arrow="off",
+        icon=":material/shopping_bag:",
+        border=True,
+        height="stretch",
+    )
+
+ytd_gross = int(wallet_status["ytd_taxable_gross"])
+threshold = int(wallet_status["tax_free_threshold"])
+remaining = int(wallet_status["threshold_remaining"])
+excess = int(wallet_status["threshold_excess"])
+tax_credits = int(wallet_status["tax_credit_collected"])
+safe_to_spend = int(wallet_status["safe_to_spend"])
+threshold_status = wallet_status["threshold_status"]
+
+ratio = min(ytd_gross / threshold, 1.0) if threshold > 0 else 1.0
+pct_used = min((ytd_gross * 100) // threshold, 999) if threshold > 0 else 100
+
+with st.container(border=True):
+    bar_col, meta_col = st.columns([1.65, 1.35], gap="large", vertical_alignment="center")
+    with bar_col:
+        status_color = (
+            "green"
+            if threshold_status == "BELOW_THRESHOLD"
+            else ("orange" if threshold_status == "AT_THRESHOLD" else "red")
+        )
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"**{THRESHOLD_TITLES[country_code]}** · {JURISDICTION_NAMES[country_code]}")
+            st.badge(threshold_status.replace("_", " ").title(), color=status_color)
+        st.progress(
+            ratio,
+            text=f"{fmt_money(ytd_gross, country_code)} / {fmt_money(threshold, country_code)} ({pct_used}%)",
+        )
+        if excess > 0:
+            st.caption(f"YTD taxable gross exceeds threshold by {fmt_money(excess, country_code)}.")
+        else:
+            st.caption(f"Tax-free headroom remaining: {fmt_money(remaining, country_code)}.")
+
+    with meta_col:
+        m1, m2, m3 = st.columns(3, gap="small")
+        m1.metric("Safe to spend", fmt_money(safe_to_spend, country_code), border=True, height="stretch")
+        m2.metric("Tax credits", fmt_money(tax_credits, country_code), border=True, height="stretch")
+        m3.metric(
+            "Pending queue",
+            str(wallet_status["pending_proposals_count"]),
+            border=True,
+            height="stretch",
+        )
+
+# ---------------------------------------------------------------------------
+# 3. 3 Main Tabs (Left) + 4. Immutable Execution & Audit Log (Right Panel)
+# ---------------------------------------------------------------------------
+main_col, log_col = st.columns([1.65, 1.0], gap="large")
+
+with main_col:
+    tab_income, tab_expense, tab_estimator = st.tabs(
+        [
+            ":material/account_balance_wallet: Income allocation",
+            ":material/security: Expense guardrail",
+            ":material/public: Global freelance tax estimator",
+        ]
+    )
+
+    # -------------------------------------------------------- Tab 1: Income
+    with tab_income:
+        with st.container(border=True):
+            st.subheader("Income allocation", icon=":material/account_balance_wallet:")
+            st.caption(
+                "Two-step approval gate: simulate the 4-bucket split as PENDING first, then explicitly approve or reject."
+            )
+
+            inc_category = st.segmented_control(
+                "Income category",
+                options=CATEGORY_OPTIONS,
+                default="taxable_gross",
+                required=True,
+                format_func=lambda k: CATEGORY_LABELS[k],
+                key="income_category_control",
+            )
+            active_category = inc_category or "taxable_gross"
+            st.caption(CATEGORY_HELP[active_category])
+
+            step_amt = 100_000 if country_code == "ID" else 100
+            default_amt = 10_000_000 if country_code == "ID" else 5_000
+
+            with st.form("income_proposal_form", border=False):
+                c1, c2 = st.columns(2)
+                inc_amount = c1.number_input(
+                    f"Gross amount ({wallet_status['currency']})",
+                    min_value=1,
+                    value=default_amt,
+                    step=step_amt,
+                    key=f"inc_amount_{country_code}",
+                )
+                withheld_tax = c2.number_input(
+                    f"Withheld tax ({wallet_status['currency']})",
+                    min_value=0,
+                    value=0,
+                    step=10_000 if country_code == "ID" else 50,
+                    disabled=active_category != "taxable_withheld",
+                    help="Required (> 0) for taxable_withheld; locked to 0 for other categories.",
+                    key=f"inc_withheld_{country_code}",
+                )
+                c3, c4 = st.columns([1.5, 1.0])
+                inc_desc = c3.text_input(
+                    "Description",
+                    value="Freelance client invoice",
+                    placeholder="e.g. Client UI/UX retainer, Monthly salary, Family transfer",
+                    key="inc_desc",
+                )
+                reserve_override = c4.text_input(
+                    "Reserve rate % override (optional)",
+                    value="",
+                    placeholder=f"Default {default_reserve_pct}%",
+                    key="inc_reserve_override",
+                )
+                inc_date = st.date_input("Transaction date", value=date.today(), key="inc_date")
+                submitted_proposal = st.form_submit_button(
+                    "Propose allocation",
+                    icon=":material/bolt:",
+                    type="primary",
+                    width="stretch",
+                )
+
+            if submitted_proposal:
+                try:
+                    effective_withheld = int(withheld_tax) if active_category == "taxable_withheld" else 0
+                    pct_arg = reserve_override.strip() or None
+                    proposal = propose_income_allocation(
+                        amount=int(inc_amount),
+                        income_category=active_category,
+                        withheld_tax=effective_withheld,
+                        description=inc_desc.strip(),
+                        tx_date=inc_date.isoformat(),
+                        reserve_rate_pct=pct_arg,
+                        country_code=country_code,
+                    )
+                    st.session_state["pending_proposal"] = proposal
+                    st.session_state["last_auth_result"] = None
+                    append_audit_logs(proposal.get("activity_log"))
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc), title="Validation error", icon=":material/error:")
+
+        pending = st.session_state.get("pending_proposal")
+        if pending and pending.get("status") == "PENDING":
+            p_code = pending["country_code"]
+            alloc = pending["allocation"]
+            with st.container(border=True):
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    st.markdown(f"**Pending proposal** `{pending['proposal_id']}`")
+                    st.badge(
+                        "Waiting for authorization",
+                        icon=":material/hourglass_top:",
+                        color="orange",
+                    )
+                st.caption(
+                    f"Category: `{pending['income_category']}` · "
+                    f"Gross: {fmt_money(pending['amount'], p_code)} · "
+                    f"Reserve rate: {pending['reserve_rate_pct']}%"
+                )
+
+                preview_df = pd.DataFrame(
+                    [
+                        ("Tax reserve (locked)", fmt_money(alloc["tax_reserve"], p_code)),
+                        ("Tax credit recorded", fmt_money(pending["tax_credit_add"], p_code)),
+                        ("Net disposable", fmt_money(pending["net_disposable"], p_code)),
+                        ("Needs (55%)", fmt_money(alloc["needs"], p_code)),
+                        ("Safety & growth (25%)", fmt_money(alloc["safety_growth"], p_code)),
+                        ("Wants (20%)", fmt_money(alloc["wants"], p_code)),
+                    ],
+                    columns=["Allocation component", f"Amount ({pending['currency']})"],
+                )
+                st.dataframe(
+                    preview_df,
+                    hide_index=True,
+                    width="stretch",
+                    alt="Proposed four-bucket income allocation breakdown pending authorization",
+                )
+
+                with st.container(horizontal=True):
+                    if st.button(
+                        "Approve & commit",
+                        icon=":material/check_circle:",
+                        type="primary",
+                        width="stretch",
+                        key="btn_approve_proposal",
+                    ):
+                        try:
+                            auth_res = authorize_income_allocation(
+                                proposal_id=pending["proposal_id"],
+                                approved=True,
+                            )
+                            append_audit_logs(auth_res.get("activity_log"))
+                            st.session_state["pending_proposal"] = None
+                            st.session_state["last_auth_result"] = auth_res
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc), title="Authorization error", icon=":material/error:")
+
+                    if st.button(
+                        "Reject",
+                        icon=":material/cancel:",
+                        width="stretch",
+                        key="btn_reject_proposal",
+                    ):
+                        try:
+                            auth_res = authorize_income_allocation(
+                                proposal_id=pending["proposal_id"],
+                                approved=False,
+                            )
+                            append_audit_logs(auth_res.get("activity_log"))
+                            st.session_state["pending_proposal"] = None
+                            st.session_state["last_auth_result"] = auth_res
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc), title="Authorization error", icon=":material/error:")
+
+        last_auth = st.session_state.get("last_auth_result")
+        if last_auth:
+            if last_auth["status"] == "EXECUTED":
+                st.success(
+                    f"Proposal `{last_auth['proposal_id']}` committed to SQLite and bucket balances updated.",
+                    title="Allocation executed",
+                    icon=":material/check_circle:",
+                )
+            else:
+                st.info(
+                    f"Proposal `{last_auth['proposal_id']}` rejected; wallet balances remain unchanged.",
+                    title="Allocation rejected",
+                    icon=":material/info:",
+                )
+
+    # ------------------------------------------------------- Tab 2: Expense
+    with tab_expense:
+        with st.container(border=True):
+            st.subheader("Expense guardrail", icon=":material/security:")
+            st.caption(
+                "Record spending from needs, wants, or safety_growth. Any withdrawal attempt from tax_reserve is hard-blocked."
+            )
+
+            with st.form("expense_guardrail_form", border=False):
+                e1, e2 = st.columns(2)
+                exp_amount = e1.number_input(
+                    f"Expense amount ({wallet_status['currency']})",
+                    min_value=1,
+                    value=250_000 if country_code == "ID" else 100,
+                    step=50_000 if country_code == "ID" else 25,
+                    key=f"exp_amount_{country_code}",
+                )
+                exp_bucket = e2.selectbox(
+                    "Source bucket",
+                    options=BUCKET_OPTIONS,
+                    format_func=lambda b: BUCKET_LABELS[b],
+                    key="exp_bucket",
+                )
+                e3, e4 = st.columns([2, 1])
+                exp_desc = e3.text_input(
+                    "Expense description",
+                    value="Operational / living expense",
+                    key="exp_desc",
+                )
+                exp_date = e4.date_input("Expense date", value=date.today(), key="exp_date")
+                submitted_expense = st.form_submit_button(
+                    "Record expense",
+                    icon=":material/receipt_long:",
+                    type="primary",
+                    width="stretch",
+                )
+
+            if submitted_expense:
+                try:
+                    exp_res = record_personal_expense(
+                        amount=int(exp_amount),
+                        bucket=exp_bucket,
+                        description=exp_desc.strip(),
+                        tx_date=exp_date.isoformat(),
+                        country_code=country_code,
+                    )
+                    append_audit_logs(exp_res.get("activity_log"))
+                    st.session_state["last_expense_result"] = exp_res
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc), title="Validation error", icon=":material/error:")
+
+        last_exp = st.session_state.get("last_expense_result")
+        if last_exp:
+            e_code = last_exp["country_code"]
+            if last_exp["status"] == "BLOCKED":
+                st.error(
+                    f"{last_exp['error']} Attempted amount: {fmt_money(last_exp['amount'], e_code)}.",
+                    title="Hard guardrail blocked",
+                    icon=":material/gpp_bad:",
+                )
+            else:
+                st.success(
+                    f"Recorded {fmt_money(last_exp['amount'], e_code)} on `{last_exp['bucket']}` "
+                    f"(new balance: {fmt_money(last_exp['new_balance'], e_code)}).",
+                    title="Expense recorded",
+                    icon=":material/check_circle:",
+                )
+                for warning_msg in last_exp.get("warnings", []):
+                    st.warning(warning_msg, title="Overspending alert", icon=":material/warning:")
+
+    # ----------------------------------------------------- Tab 3: Estimator
+    with tab_estimator:
+        with st.container(border=True):
+            st.subheader("Global freelance tax estimator", icon=":material/public:")
+            st.caption(
+                "Deterministic annual tax calculation (integer & Decimal only) via calculate_global_freelance_tax."
+            )
+
+            est_country_choice = st.segmented_control(
+                "Tax jurisdiction",
+                options=JURISDICTION_OPTIONS,
+                default=country_code,
+                required=True,
+                format_func=lambda c: JURISDICTION_NAMES[c],
+                key="estimator_country",
+            )
+            est_country = est_country_choice or country_code
+            est_currency = JURISDICTION_CONFIG[est_country]["currency"]
+
+            with st.form("global_tax_form", border=False):
+                t1, t2, t3 = st.columns(3)
+                est_gross = t1.number_input(
+                    f"Annual gross income ({est_currency})",
+                    min_value=0,
+                    value=120_000_000 if est_country == "ID" else 60_000,
+                    step=1_000_000 if est_country == "ID" else 1_000,
+                    key=f"est_gross_{est_country}",
+                )
+                est_expenses = t2.number_input(
+                    f"Deductible expenses ({est_currency})",
+                    min_value=0,
+                    value=0 if est_country == "ID" else 5_000,
+                    step=500_000 if est_country == "ID" else 500,
+                    help="ID uses NPPN 50% norma (it_consultant); US/SG deduct itemized expenses.",
+                    key=f"est_expenses_{est_country}",
+                )
+                est_credit = t3.number_input(
+                    f"Tax credit / withheld ({est_currency})",
+                    min_value=0,
+                    value=0,
+                    step=500_000 if est_country == "ID" else 500,
+                    key=f"est_credit_{est_country}",
+                )
+                submitted_est = st.form_submit_button(
+                    "Calculate tax estimate",
+                    icon=":material/calculate:",
+                    type="primary",
+                    width="stretch",
+                )
+
+            if submitted_est:
+                try:
+                    est_res = calculate_global_freelance_tax(
+                        country_code=est_country,
+                        gross_income=int(est_gross),
+                        deductible_expenses=int(est_expenses),
+                        tax_credit=int(est_credit),
+                    )
+                    append_audit_logs(est_res.get("activity_log"))
+                    st.session_state["last_tax_estimate"] = est_res
+                    st.rerun()
+                except Exception as exc:  # noqa: BLE001
+                    st.error(str(exc), title="Tax estimation error", icon=":material/error:")
+
+        est = st.session_state.get("last_tax_estimate")
+        if est:
+            ec = est["country_code"]
+            with st.grid(4, gap="small"):
+                st.metric("Taxable income", fmt_money(est["taxable_income"], ec), border=True, height="stretch")
+                st.metric("Tax before credit", fmt_money(est["tax_before_credit"], ec), border=True, height="stretch")
+                st.metric("Tax credit", fmt_money(est["tax_credit"], ec), border=True, height="stretch")
+                st.metric(
+                    "Tax payable",
+                    fmt_money(est["tax_payable"], ec),
+                    est["position"].replace("_", " ").upper(),
+                    delta_color="off",
+                    delta_arrow="off",
+                    border=True,
+                    height="stretch",
+                )
+
+            for warning_msg in est.get("warnings", []):
+                st.warning(warning_msg, title="Rules notice", icon=":material/warning:")
+
+            if est.get("steps"):
+                steps_df = pd.DataFrame(est["steps"])
+                st.dataframe(
+                    steps_df,
+                    hide_index=True,
+                    width="stretch",
+                    alt=f"Step-by-step annual tax calculation breakdown for {ec}",
+                )
+
+            if est.get("brackets"):
+                with st.expander("Progressive tax brackets", icon=":material/stacked_bar_chart:"):
+                    st.dataframe(
+                        pd.DataFrame(est["brackets"]),
+                        hide_index=True,
+                        width="stretch",
+                        alt=f"Progressive tax brackets applied for {ec}",
+                    )
+
+            st.caption(f"Rules version: `{est.get('rules_version', '-')}` · {est.get('disclaimer', '')}")
+
+# ---------------------------------------------------------------------------
+# 4. Right/Bottom Panel: Immutable Execution & Audit Log
+# ---------------------------------------------------------------------------
+with log_col:
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            with st.container(gap=None):
+                st.markdown("**Immutable execution & audit log**")
+                log_entries: list[str] = st.session_state.get("audit_log", [])
+                st.caption(f"{len(log_entries)} chronological event(s)")
+            if st.button(
+                "Sync",
+                icon=":material/sync:",
+                key="btn_sync_status",
+                type="secondary",
+                help="Fetch current wallet status and append audit entry",
+            ):
+                fresh = get_wallet_and_tax_status(country_code=country_code)
+                append_audit_logs(fresh.get("activity_log"))
                 st.rerun()
-            except Exception as e:  # noqa: BLE001
-                st.error(f"{type(e).__name__}: {e}")
 
-# ---------------------------------------------------------------- Result
-with tab_result:
-    if not result:
-        st.info("Run the agent first.")
-    else:
-        s, t = result["summary"], result["tax"]
-        st.subheader("3 · Tax estimate")
-        rec = t.get("recommendation")
-        best = t["nppn"] if (rec and rec["mode"] == "NPPN") else t["bookkeeping"]
-        c = st.columns(5)
-        c[0].metric("Gross income", rp(s["gross"]))
-        c[1].metric("Deductible expenses", rp(s["expenses"]))
-        c[2].metric("Neto", rp(best["neto"]))
-        c[3].metric("PKP", rp(best["pkp"]))
-        c[4].metric("Tax payable", rp(best["tax_payable"]), best["position"].replace("_", " ").title(), delta_color="off")
-        if rec:
-            st.success(f'Lower tax with **{rec["mode"]}**: saves {rp(rec["saving"])} before credits. {rec["caveat"]}')
-        if t.get("nppn_error"):
-            st.warning(f'NPPN unavailable: {t["nppn_error"]}  → fill `norma_data.json` or use Advanced → manual norma.')
-        left, right = st.columns(2)
-        for col, key, title in ((left, "nppn", "NPPN"), (right, "bookkeeping", "Bookkeeping")):
-            with col:
-                m = t.get(key)
-                st.markdown(f"**{title}**")
-                if m:
-                    st.dataframe(pd.DataFrame([("Neto", m["neto"]), ("PTKP " + m["ptkp_status"], m["ptkp"]), ("PKP", m["pkp"]),
-                                               ("Tax before credit", m["tax_before_credit"]), ("Tax credit", m["tax_credit"]),
-                                               ("Tax payable", m["tax_payable"])], columns=["item", "Rp"]),
-                                 hide_index=True, width="stretch")
-                    with st.expander("Pasal 17 layers"):
-                        st.dataframe(pd.DataFrame(m["brackets"]), hide_index=True, width="stretch")
-                else:
-                    st.caption("n/a")
-        for w in result["warnings"]:
-            st.warning(w)
-        d = st.columns(3)
-        d[0].download_button("⬇ Transactions CSV", export.transactions_csv(result), f'{result["run_id"]}_transactions.csv', "text/csv")
-        d[1].download_button("⬇ Summary CSV", export.summary_csv(result), f'{result["run_id"]}_summary.csv', "text/csv")
-        d[2].download_button("⬇ Excel (3 sheets)", export.to_xlsx(result), f'{result["run_id"]}_spt_prep.xlsx',
-                             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        st.caption(f'Rules version {result["rules_version"]} · {export.DISCLAIMER}')
+        if not log_entries:
+            st.caption("No audit events recorded yet.")
+        else:
+            with st.container(height=500, border=True):
+                for idx, entry in enumerate(log_entries, start=1):
+                    st.markdown(format_audit_line(idx, entry))
 
-# ---------------------------------------------------------------- Activity log
-with tab_log:
-    if not result:
-        st.info("Run the agent first.")
-    else:
-        st.subheader(f'Run {result["run_id"]} · {result["meta"].get("filename")}')
-        for stp in result["log"]:
-            with st.expander(f'{ICON.get(stp["status"], "•")} {stp["name"]} · {stp.get("tool", "")} · {stp["duration_ms"]} ms'
-                             + (f' · via {stp["via"]}' if stp.get("via") else ""),
-                             expanded=stp["name"] == "tax_calculation"):
-                if stp.get("error"):
-                    st.error(stp["error"])
-                a, b = st.columns(2)
-                a.caption("input"); a.code(json.dumps(stp.get("input"), indent=2, ensure_ascii=False, default=str), "json")
-                b.caption("output"); b.code(json.dumps(stp.get("output"), indent=2, ensure_ascii=False, default=str), "json")
+            with st.expander("Raw JSON activity_log", icon=":material/data_object:"):
+                st.code(json.dumps(log_entries, indent=2, ensure_ascii=False), language="json")
+
+st.caption(wallet_status.get("disclaimer", "Estimate only, not tax advice."))

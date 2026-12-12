@@ -1,7 +1,68 @@
+# FinTax — Autonomous Tax & Cashflow Guardrail Theme (Dark)
+# Follows Streamlit developing-with-streamlit financial-dashboard / bi-dashboard best practices
+
 [theme]
-primaryColor = "#1F6FEB"
-backgroundColor = "#0E1117"
-secondaryBackgroundColor = "#161B22"
+base = "dark"
+primaryColor = "#2563EB"
+backgroundColor = "#0B0F17"
+secondaryBackgroundColor = "#131923"
+codeBackgroundColor = "#0D1117"
 textColor = "#E6EDF3"
+linkColor = "#60A5FA"
+borderColor = "#263041"
+codeTextColor = "#C9D1D9"
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "0.75rem"
+buttonRadius = "0.55rem"
+paddingTop = "1rem"
+paddingBottom = "2rem"
+
+# Typography
+font = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+codeFontSize = "13px"
+headingFontSizes = ["26px", "20px", "17px", "15px", "14px", "12px"]
+headingFontWeights = [700, 600, 600, 600, 500, 500]
+metricValueFontSize = "1.65rem"
+metricValueFontWeight = 700
+linkUnderline = false
+
+# Semantic colors
+greenColor = "#34D399"
+redColor = "#F87171"
+yellowColor = "#FBBF24"
+orangeColor = "#FB923C"
+blueColor = "#60A5FA"
+violetColor = "#A78BFA"
+grayColor = "#8B949E"
+
+# Chart & dataframe styling
+chartCategoricalColors = [
+    "#60A5FA",
+    "#34D399",
+    "#A78BFA",
+    "#F87171",
+    "#FBBF24",
+    "#38BDF8",
+    "#94A3B8",
+    "#FB923C",
+]
+dataframeBorderColor = "#263041"
+dataframeHeaderBackgroundColor = "#131923"
+dataframeHeaderTextColor = "#F0F6FC"
+
+[theme.sidebar]
+backgroundColor = "#0B0F17"
+secondaryBackgroundColor = "#131923"
+codeBackgroundColor = "#0D1117"
+textColor = "#E6EDF3"
+borderColor = "#263041"
+primaryColor = "#2563EB"
+linkColor = "#60A5FA"
+
 [server]
 maxUploadSize = 5

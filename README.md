@@ -28,7 +28,7 @@ flowchart LR
 ### 1. Tax-preparation pipeline (CSV → tax estimate)
 1. **Ingest**: parse CSV in a sandbox (local subprocess or Sandcovery); bad rows are rejected with a reason.
 2. **Rule pass**: keyword classifier via MCP; confidence ≥ 0.7 is accepted (`source=rule`).
-3. **AI pass**: remaining rows go to Gemini as structured JSON `{label, confidence, reason}`; confidence < 0.7 becomes `NEEDS_REVIEW`.
+3. **AI pass**: remaining rows (excluding `FOREIGN_CURRENCY_REVIEW`) go to Gemini as structured JSON `{label, confidence, reason}`; confidence < 0.7 or no valid AI key becomes `NEEDS_REVIEW`.
 4. **Human review**: the user edits labels (`source=human`) and the tax is recomputed.
 5. **Aggregate + tax**: `gross = Σ TAXABLE_INCOME`, `expenses = Σ DEDUCTIBLE_EXPENSE`; foreign-currency rows are excluded until an official rate is supplied. `compare_tax_modes` then runs:
    - **NPPN**: `net = gross × norma`
@@ -39,13 +39,13 @@ flowchart LR
 Row labels: `TAXABLE_INCOME`, `DEDUCTIBLE_EXPENSE`, `NON_TAXABLE`, `PERSONAL_EXPENSE`, `FOREIGN_CURRENCY_REVIEW`, `ONLINE_SALES_REVIEW`, `NEEDS_REVIEW`.
 
 ### 2. Cash-flow wallet with tax guardrail (SQLite ledger)
-`CashflowExecutionAgent` classifies each inflow, then proposes an allocation that must be approved before it is committed.
+`CashflowExecutionAgent` (`agent/cashflow_agent.py`) classifies each inflow via regex rules (`classify_income_source`), then proposes an allocation that must be approved before it is committed. The Streamlit `Cashflow wallet` tab exposes the underlying wallet tools directly across `ID`, `US`, and `SG` jurisdictions.
 
 | Income category | Rule |
 |---|---|
 | `non_taxable` | no reserve; full amount goes to personal buckets |
 | `taxable_withheld` | client withholding is recorded as tax credit; no reserve |
-| `taxable_gross` | tax reserve (default 2.5% for ID) is set aside first |
+| `taxable_gross` | tax reserve is set aside first (default `2.5%` ID, `25.0%` US, `5.0%` SG) |
 
 The remaining net amount is split into **needs 55% / safety_growth 25% / wants 20%** (rounding remainder goes to wants), next to the `tax_reserve` bucket.
 
@@ -61,35 +61,41 @@ Tool functions live in `mcp_server/tools.py` (single source of truth); the same 
 
 
 ## Features
-- Two tax modes (NPPN and bookkeeping) with a side-by-side recommendation
-- Row-level explainability: label, reason, confidence, source (`rule` / `ai` / `human`)
-- Human-in-the-loop review that recomputes the tax
+- Hero CSV bank-statement upload with pre-run preview/validation and one-click sample datasets (`freelancer_clean.csv`, `freelancer_edge_cases.csv`)
+- Two Indonesian tax modes (NPPN and bookkeeping) with a side-by-side recommendation and Pasal 17 bracket breakdown
+- Row-level explainability: label, reason, confidence, source (`rule` / `ai` / `human`) + category breakdown chart
+- Human-in-the-loop review that recomputes the tax (`source=human`)
 - Safe handling of reimbursements, foreign currency, salary, marketplace sales, interest and own-account transfers
 - Never guesses a norma: a missing norma raises an explicit error; an unverified norma shows a warning
 - Toolbox fallback: MCP first, direct local call if MCP fails (the reason is logged)
-- Run history, tool-call inspector and exportable Excel with the tax-rules version
+- Run history, tool-call inspector and exportable CSV / 3-sheet Excel with the tax-rules version
+- Cash-flow wallet guardrail (`needs` 55% / `safety_growth` 25% / `wants` 20% / locked `tax_reserve`) with two-step approval gate and simplified `ID` / `US` / `SG` freelance tax estimator
 
 ## Quickstart
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: WSL2 / Linux
 pip install -r requirements-dev.txt
-pytest -q                                              # 39 tests: tax engine, wallet engine, pipeline
+pytest -q                                              # 52 tests: tax engine, wallet engine, pipeline
 cp .env.example .env                                   # optional: add GEMINI_API_KEY
 streamlit run app/streamlit_app.py
 ```
 No Gemini key? It still runs: rules classify what they can and the rest goes to human review.
 
-**Streamlit tabs:** Run · Review · Result · Activity log.
+**Streamlit tabs:** Run · Review · Result · Activity log · Cashflow wallet.
+
+> An optional standalone Vite + React/TypeScript frontend lives in `frontend/` and connects to `app_cloud.py` over HTTP (`/health`, `/api/tools/{tool_name}`). It is not required to run the Streamlit app.
 
 ## Configuration (`.env`)
 | Variable | Purpose |
 |---|---|
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Gemini access (default `gemini-2.5-flash`) |
 | `TOOLBOX` | `mcp` (stdio, default) · `local` · `http` (deployed MCP; set `MCP_URL`) |
-| `SANDBOX` | `local` (default) · `sandcovery` (falls back to local on failure) |
+| `SANDBOX` | `local` (default) · `sandcovery` (`SANDCOVERY_SLUG`, default `sandcovery/2x4`; falls back to local on failure) |
 | `SANDCOVERY_API_KEY` | Sandcovery key (starts with `ak_`) |
 | `APP_API_KEY` | optional `X-API-Key` for the REST API; open demo access if unset |
-| `WALLET_DB_PATH` | SQLite wallet location (default `runs/wallet_state.db`) |
+| `HOST`, `PORT`, `MCP_TRANSPORT` | bind host/port (`0.0.0.0:8000`) and FastMCP transport (`stdio` or `streamable-http`) |
+| `WALLET_DB_PATH`, `RUNS_DIR` | SQLite wallet DB (`runs/wallet_state.db`) and run-log directory (`runs/`) |
+| `WELLKNOWN_API_KEY` | optional Wellknown registry API key |
 
 ## Running the MCP server and cloud API
 ```bash
@@ -108,6 +114,7 @@ docker build -t fintax . && docker run -p 8000:8000 fintax       # same, contain
 ## Repo map
 ```
 app/            streamlit_app.py
+.streamlit/     config.toml
 app_cloud.py    FastAPI REST + mounted MCP endpoint
 mcp_server/     tax_rules.py | classify_rules.py | wallet_engine.py | tools.py | server.py | norma_data.json
 agent/          orchestrator.py | cashflow_agent.py | llm.py | toolbox.py | sandbox.py | runlog.py | export.py | ingest_script.py
@@ -120,16 +127,17 @@ Dockerfile      .github/workflows/ci.yml (pytest on push / PR)
 ```
 
 ## Scope
-**In:** CSV upload; PTKP status and profession; per-row classification with confidence and reasons; human review; NPPN vs bookkeeping; tax credit input; wallet with tax reserve and approval gate; run log; CSV/Excel export.
+**In:** CSV upload & validation; PTKP status and profession; per-row classification with confidence and reasons; human review; NPPN vs bookkeeping; tax credit input; wallet with tax reserve and approval gate; simplified `ID` / `US` / `SG` freelance estimator; run log; CSV/Excel export.
 **Out:** official Coretax filing, VAT, UMKM final income tax, K/I (combined spouse income), real bank integration, automatic FX rates, multi-year optimization.
 
 ## Known limitations (honest list)
-- **Norma values come from a secondary source** and are marked `verified: false`; confirm against PER-17/PJ/2015 Lampiran I. Professions with a norma: IT consultant, designer, photographer, writer, content creator; any profession without one has no norma yet.
+- **Norma values come from a secondary source** (Gadjian blog, 2021) and are marked `verified: false`; confirm KLU codes and rates against PER-17/PJ/2015 Lampiran I. Currently only 3 professions have filled norma values (`it_consultant`, `designer`, `photographer`), while `writer` and `content_creator` have `norma_pct: null` and cannot use NPPN without a manual demo override.
 - PTKP for statuses other than TK/0 should be confirmed against the official regulation. Tax rules version is `2026.0-draft`.
 - Foreign-currency rows need a manual IDR amount (official tax rate).
 - The US/SG freelance tax functions are simplified estimates.
 - The Sandcovery runner is tested with a fake client; run `scripts/check_sandcovery.py` with a real key to confirm. Wellknown submission is manual.
 - The Gemini path is validated offline (schema/validation tests) and needs a real API key to be exercised end to end.
 - Run history and the wallet DB live on local disk (ephemeral on Streamlit Community Cloud and containers).
+- The Vite/TypeScript SPA in `frontend/` is separate from the Streamlit UI (`app/streamlit_app.py`), is not built or served by `Dockerfile` or CI, and targets the `app_cloud.py` REST endpoints.
 
 See `docs/SCOPE_AND_ALGORITHM.md` for the algorithm and references.

@@ -6,7 +6,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt fastapi uvicorn
 
 COPY . .
-RUN mkdir -p /app/runs
+RUN mkdir -p /app/runs && chmod -R 777 /app/runs
 
 EXPOSE 8000
 

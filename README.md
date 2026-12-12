@@ -1,3 +1,9 @@
+---
+title: FinTax MCP
+sdk: docker
+app_port: 8000
+---
+
 # FinTax
 
 **AI-powered personal finance & tax assistant for Indonesian freelancers.**

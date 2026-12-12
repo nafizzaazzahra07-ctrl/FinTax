@@ -57,7 +57,8 @@ The remaining net amount is split into **needs 55% / safety_growth 25% / wants 2
 ## MCP tools
 `list_professions`, `get_ptkp`, `classify_transaction(s)`, `calculate_tax_nppn`, `calculate_tax_bookkeeping`, `compare_tax_modes`, `calculate_global_freelance_tax` (ID / US / SG), `propose_income_allocation`, `authorize_income_allocation`, `record_personal_expense`, `get_wallet_and_tax_status`.
 
-Tool functions live in `mcp_server/tools.py` (single source of truth); the same functions are registered as MCP tools and exposed over REST.
+Tool functions live in `mcp_server/tools.py` (single source of truth); the same functions are registered as MCP tools and exposed over REST.FinTax — Autonomous Tax & Cashflow Guardrail is now verified on Wellknown — an index that checks whether agents and MCP servers actually respond, rather than trusting a README. Live status and 30-day reliability: https://wellknown.network/agents/fintax-autonomous-tax-cashflow-guardrail
+
 
 ## Features
 - Two tax modes (NPPN and bookkeeping) with a side-by-side recommendation

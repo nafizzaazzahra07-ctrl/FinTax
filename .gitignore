@@ -7,11 +7,19 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-<<<<<<< Updated upstream
-node_modules
+# Node / frontend
+node_modules/
 dist
 dist-ssr
 *.local
+
+# Python / tests / runtime
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+runs/
+.env
 
 # Editor directories and files
 .vscode/*
@@ -23,7 +31,3 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-=======
-.pytest_cache/
-.env
->>>>>>> Stashed changes

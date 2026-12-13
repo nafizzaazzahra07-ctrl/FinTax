@@ -1,0 +1,22 @@
+date,description,amount,type
+2026-01-05,Client Invoice #101 - PT Maju Jaya,15000000,CR
+2026-01-08,"Wise Transfer USD 1,500.00 - Acme Inc New York (INV-2026-01)",24000000,CR
+2026-01-12,January Salary - PT Sejahtera,8000000,CR
+2026-01-14,Domain Hosting - Namecheap,250000,DB
+2026-01-16,Transfer to Personal Savings Account,3000000,DB
+2026-01-20,Starbucks Coffee,85000,DB
+2026-01-22,"Payoneer Payout SGD 2,400.00 - Lumen Pte Ltd Singapore",28500000,CR
+2026-01-25,Figma Subscription,180000,DB
+2026-01-28,Bank Savings Interest,12500,CR
+2026-02-02,Client Invoice #102 - CV Bintang Digital,22500000,CR
+2026-02-04,PayPal Transfer USD 800.00 - Brightly LLC Austin TX,12800000,CR
+2026-02-06,Client Travel Reimbursement - Jakarta,1800000,CR
+2026-02-09,Work Mobile Data / Internet Plan,400000,DB
+2026-02-11,Grab Ride Transport,62000,DB
+2026-02-14,Shopee Payout - Digital Template Sales,1250000,CR
+2026-02-18,Transfer from Mother (Family Support),1000000,CR
+2026-02-20,"Stripe Payout USD 1,200.00 - DesignLab Inc San Francisco",19200000,CR
+2026-02-22,AWS Cloud Services,320000,DB
+2026-02-25,UI Consulting Fee - PT Nusantara,6000000,CR
+2026-02-27,Netflix Subscription,186000,DB
+2026-02-28,Tokopedia Marketplace Balance Withdrawal,850000,CR

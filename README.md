@@ -5,6 +5,8 @@ Turns a raw bank-statement CSV into categorized cash-flow records and an explain
 
 > Estimate only, not tax advice. / Hanya estimasi, bukan nasihat pajak.
 
+Link Demo: https://fintax-agent.streamlit.app/
+
 ## Why it is an agent, not a chatbot
 FinTax is a purpose-built **workflow agent**. Gemini interprets messy transaction descriptions and proposes labels; humans verify; **every number comes from deterministic Python executed through MCP tools**.
 
